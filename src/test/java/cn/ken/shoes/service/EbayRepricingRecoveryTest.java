@@ -78,6 +78,57 @@ class EbayRepricingRecoveryTest {
     }
 
     @Test
+    void restocksAndRepricesWhenEbayRefusesAPriceOnlyUpdateOnAnEmptyListing() {
+        List<List<OfferPriceQuantity>> calls = new ArrayList<>();
+        when(client.bulkUpdatePriceQuantity(anyList())).thenAnswer(inv -> {
+            List<OfferPriceQuantity> updates = inv.getArgument(0);
+            calls.add(updates);
+            return updates.stream().map(u -> u.availableQuantity() == null
+                    ? new OfferUpdateResult(u.sku(), u.offerId(), 400,
+                    "HTTP 400: 25004: At least one of the variations must have a quantity greater than 0.")
+                    : new OfferUpdateResult(u.sku(), u.offerId(), 200, null)).toList();
+        });
+
+        EbayRepricingRecovery.Resolution result = recovery.newRound().apply(List.of(restockable("o1"))).get(0);
+
+        assertThat(result.kind()).isEqualTo(EbayRepricingRecovery.Kind.UPDATED);
+        assertThat(result.note()).contains("补库存");
+        assertThat(calls).hasSize(2);
+        assertThat(calls.get(1).get(0).availableQuantity()).isEqualTo(1);
+        assertThat(calls.get(1).get(0).price()).isEqualByComparingTo("99.00");
+        verify(client, never()).withdrawOfferByInventoryItemGroup(anyString(), anyString());
+    }
+
+    @Test
+    void reportsFailureWhenRestockingStillFails() {
+        when(client.bulkUpdatePriceQuantity(anyList())).thenAnswer(inv -> {
+            List<OfferPriceQuantity> updates = inv.getArgument(0);
+            return updates.stream().map(u -> new OfferUpdateResult(u.sku(), u.offerId(), 400,
+                    "HTTP 400: 25004: quantity")).toList();
+        });
+
+        EbayRepricingRecovery.Resolution result = recovery.newRound().apply(List.of(restockable("o1"))).get(0);
+
+        assertThat(result.failed()).isTrue();
+        assertThat(result.error()).contains("补库存后仍失败");
+        verify(client, times(2)).bulkUpdatePriceQuantity(anyList());
+    }
+
+    @Test
+    void doesNotRestockWhenTheCallerOnlyChangesPrices() {
+        when(client.bulkUpdatePriceQuantity(anyList())).thenAnswer(inv -> {
+            List<OfferPriceQuantity> updates = inv.getArgument(0);
+            return updates.stream().map(u -> new OfferUpdateResult(u.sku(), u.offerId(), 400,
+                    "HTTP 400: 25004: quantity")).toList();
+        });
+
+        EbayRepricingRecovery.Resolution result = recovery.newRound().apply(List.of(price("o1"))).get(0);
+
+        assertThat(result.failed()).isTrue();
+        verify(client, times(1)).bulkUpdatePriceQuantity(anyList());
+    }
+
+    @Test
     void withdrawsTheWholeGroupWhenEbayRefusesToZeroTheLastSize() {
         when(client.bulkUpdatePriceQuantity(anyList())).thenAnswer(inv -> {
             List<OfferPriceQuantity> updates = inv.getArgument(0);
@@ -225,6 +276,11 @@ class EbayRepricingRecoveryTest {
     private EbayRepricingRecovery.Target price(String offerId) {
         return new EbayRepricingRecovery.Target(new OfferPriceQuantity("SKU-" + offerId, offerId,
                 new BigDecimal("99.00"), "USD", null), "DD1391-100", "hk", false);
+    }
+
+    private EbayRepricingRecovery.Target restockable(String offerId) {
+        return new EbayRepricingRecovery.Target(new OfferPriceQuantity("SKU-" + offerId, offerId,
+                new BigDecimal("99.00"), "USD", null), "DD1391-100", "hk", false, true);
     }
 
     private EbayRepricingRecovery.Target zero(String offerId, boolean groupHasNoPrice) {

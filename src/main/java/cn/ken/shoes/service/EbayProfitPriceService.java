@@ -783,7 +783,7 @@ public class EbayProfitPriceService {
 
         List<Planned> relistedPlans = planned.stream().filter(p -> p.context().relisted()).toList();
         planned = planned.stream().filter(p -> !p.context().relisted()).toList();
-        reviseRelistedCopies(taskId, round, relistedPlans, counters, cancelled);
+        reviseRelistedCopies(taskId, round, relistedPlans, pricedListings, counters, cancelled);
 
         List<List<Planned>> batches = partition(planned, EbaySellApiClient.BULK_PRICE_QUANTITY_LIMIT);
         for (int i = 0; i < batches.size(); i += PARALLEL_BATCHES) {
@@ -797,7 +797,7 @@ public class EbayProfitPriceService {
                                 p.decision().newPrice(), properties.getDefaultCurrency(),
                                 p.decision().newQuantity()),
                                 p.context().mapping().getStyleId(), p.context().mapping().getRegion(),
-                                !pricedListings.contains(p.context().live().listingId()))).toList();
+                                !pricedListings.contains(p.context().live().listingId()), true)).toList();
                 futures.add(updateExecutor.submit(() -> recoveryRound.apply(batchTargets)));
             }
             List<List<EbayRepricingRecovery.Resolution>> results = new ArrayList<>();
@@ -929,8 +929,8 @@ public class EbayProfitPriceService {
      * <p>同一 listing 的多次修改必须串行：eBay 对同一 listing 的并发修改会互相覆盖，只有最后一次生效
      * （实测 4 批并发改同一 listing，13 个尺码只有 4 个落地）。不同 listing 之间并行。
      */
-    private void reviseRelistedCopies(Long taskId, int round, List<Planned> plans, Counters counters,
-                                      AtomicBoolean cancelled) {
+    private void reviseRelistedCopies(Long taskId, int round, List<Planned> plans, Set<String> pricedListings,
+                                      Counters counters, AtomicBoolean cancelled) {
         if (plans.isEmpty()) {
             return;
         }
@@ -948,6 +948,7 @@ public class EbayProfitPriceService {
             }
             for (int b = 0; b < wave.size(); b++) {
                 Map<Planned, String> errors;
+                String endedNote = null;
                 try {
                     errors = futures.get(b).get();
                 } catch (InterruptedException e) {
@@ -960,10 +961,53 @@ public class EbayProfitPriceService {
                         errors.put(plan, error);
                     }
                 }
+                if (lastStockRefused(wave.get(b), errors)) {
+                    endedNote = endEmptyRelistedListing(wave.get(b), errors, pricedListings);
+                }
                 for (Planned plan : wave.get(b)) {
-                    recordRelisted(taskId, round, plan, errors.get(plan), counters);
+                    if (endedNote != null) {
+                        counters.relisted++;
+                        counters.groupWithdrawn++;
+                        recordItem(taskId, round, plan, truncate(RELISTED_PREFIX + endedNote + " " + detail(plan), 250));
+                    } else {
+                        recordRelisted(taskId, round, plan, errors.get(plan), counters);
+                    }
                 }
             }
+        }
+    }
+
+    /**
+     * 多尺码刊登至少要留一个有货尺码，清掉最后一个有货尺码时 eBay 返回 942（Quantity is not valid for an
+     * item with variations）。重新上架副本多是只剩一个尺码的多尺码刊登，得物无价时就会卡在这里。
+     */
+    private static boolean lastStockRefused(List<Planned> listing, Map<Planned, String> errors) {
+        return listing.stream().anyMatch(plan -> plan.decision().action() == Action.ZERO_STOCK
+                && errors.get(plan) != null && errors.get(plan).contains("942 "));
+    }
+
+    /**
+     * 整条重新上架副本本轮都无得物价、又清不掉最后一个尺码时，直接结束这条刊登（它不是系统 offer 发布的，
+     * 用 EndItem 不会弄乱 offer 状态）。同链接还有有价尺码时不结束，仍记失败。
+     *
+     * @return 结束成功时写入明细的说明；不结束或结束失败返回 null，并把原因补到失败信息里
+     */
+    private String endEmptyRelistedListing(List<Planned> listing, Map<Planned, String> errors,
+                                           Set<String> pricedListings) {
+        String listingId = listing.getFirst().context().live().listingId();
+        if (pricedListings.contains(listingId)) {
+            listing.stream().filter(errors::containsKey).forEach(plan -> errors.put(plan,
+                    errors.get(plan) + "（eBay不允许多尺码链接清空最后一个有货尺码；同链接还有尺码有得物价，未结束链接）"));
+            return null;
+        }
+        try {
+            tradingClient.endItem(listingId);
+            log.warn("eBay重新上架链接{}所有尺码均无得物价且无法清库存，已结束刊登", listingId);
+            return "整条链接都无得物价，eBay不允许清空最后一个尺码的库存，已结束该链接";
+        } catch (RuntimeException e) {
+            String reason = "（整条链接无得物价，结束链接也失败：" + safeError(e) + "）";
+            listing.stream().filter(errors::containsKey).forEach(plan -> errors.put(plan, errors.get(plan) + reason));
+            return null;
         }
     }
 

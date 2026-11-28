@@ -817,6 +817,52 @@ class EbayProfitPriceServiceTest {
     }
 
     @Test
+    void endsRelistedCopyWhenItsOnlySizeHasNoPriceAndCannotBeZeroed() {
+        EbayListingDO mapping = listing("SKU-A", "offer-A", "AAA-1", "HK");
+        mapping.setListingId("L-MAIN");
+        when(listingMapper.selectActive()).thenReturn(List.of(mapping));
+        when(marketingClient.getRunningAdRates()).thenReturn(Map.of());
+        when(poisonClient.batchQueryPrice(anyList())).thenReturn(List.of(poison("OTHER-1", 500)));
+        doThrow(new cn.ken.shoes.client.EbayApiException(
+                "eBay ReviseInventoryStatus失败：942 Quantity is not valid for an item with variations"))
+                .when(tradingClient).reviseInventoryStatus(anyList());
+        when(tradingClient.endItem("L-COPY")).thenReturn(true);
+        pages(List.of(sku("SKU-A", "L-COPY", "150", 1)));
+
+        service.runSingleRound(7L, 1, new BigDecimal("100"), Map.of(), new AtomicBoolean());
+
+        verify(tradingClient).endItem("L-COPY");
+        assertThat(results().get("SKU-A")).startsWith(EbayProfitPriceService.RELISTED_PREFIX)
+                .contains("已结束该链接");
+    }
+
+    @Test
+    void keepsRelistedCopyWhenAnotherSizeStillHasAPrice() {
+        EbayListingDO a = listing("SKU-A", "offer-A", "AAA-1", "HK");
+        a.setListingId("L-MAIN");
+        EbayListingDO b = listing("SKU-B", "offer-B", "AAA-1", "HK");
+        b.setListingId("L-MAIN");
+        b.setEuSize("43");
+        when(listingMapper.selectActive()).thenReturn(List.of(a, b));
+        when(marketingClient.getRunningAdRates()).thenReturn(Map.of());
+        when(poisonClient.batchQueryPrice(anyList())).thenReturn(List.of(poison("AAA-1", "43", 500)));
+        doAnswer(invocation -> {
+            List<EbayTradingApiClient.InventoryRevision> list = invocation.getArgument(0);
+            if (list.stream().anyMatch(r -> r.quantity() != null && r.quantity() == 0)) {
+                throw new cn.ken.shoes.client.EbayApiException(
+                        "eBay ReviseInventoryStatus失败：942 Quantity is not valid for an item with variations");
+            }
+            return null;
+        }).when(tradingClient).reviseInventoryStatus(anyList());
+        pages(List.of(sku("SKU-A", "L-COPY", "150", 1), sku("SKU-B", "L-COPY", "150", 1)));
+
+        service.runSingleRound(7L, 1, new BigDecimal("100"), Map.of(), new AtomicBoolean());
+
+        verify(tradingClient, never()).endItem(anyString());
+        assertThat(results().get("SKU-A")).contains("942").contains("未结束链接");
+    }
+
+    @Test
     void revisesBatchesOfTheSameRelistedListingSequentially() {
         List<EbayListingDO> mappings = new ArrayList<>();
         List<EbayTradingApiClient.ActiveSku> live = new ArrayList<>();

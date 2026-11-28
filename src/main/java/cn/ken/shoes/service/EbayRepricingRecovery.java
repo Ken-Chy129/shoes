@@ -30,6 +30,7 @@ import java.util.function.LongConsumer;
  *       改价不会把它挂回去——那需要重写商品组，交给重新上传 Excel 的上架流程；</li>
  *   <li>25004 清最后一个有货尺码被拒：仅当调用方确认本轮整组都无得物价时整组下架并把映射
  *       标记为 ended（之后需重新上传 Excel 上架），否则记为失败；</li>
+ *   <li>25004 只改价被拒（eBay 上 offer 库存已是 0、整条 listing 无货）：调用方允许时（盈利改价）带上库存 1 重试；</li>
  *   <li>25097 eBay 因违规移除 listing：标记 ended，之后不再改价。</li>
  * </ul>
  */
@@ -37,6 +38,8 @@ import java.util.function.LongConsumer;
 class EbayRepricingRecovery {
 
     static final int MAX_TRANSIENT_RETRIES = 2;
+    /** 25004 补库存时写入的数量，与盈利改价「恢复库存」一致。 */
+    static final int RESTOCK_QUANTITY = 1;
     private static final long RETRY_BASE_DELAY_MS = 1000L;
     private static final int TOO_MANY_REQUESTS = 429;
 
@@ -44,7 +47,12 @@ class EbayRepricingRecovery {
      * 一个待改价的 offer。groupHasNoPrice 由调用方根据本轮得物查价结果给出：
      * 同一货号同一区域的所有在架尺码本轮都没有得物价时为 true。
      */
-    record Target(OfferPriceQuantity update, String styleId, String region, boolean groupHasNoPrice) {
+    record Target(OfferPriceQuantity update, String styleId, String region, boolean groupHasNoPrice,
+                  boolean restockWhenEmpty) {
+        Target(OfferPriceQuantity update, String styleId, String region, boolean groupHasNoPrice) {
+            this(update, styleId, region, groupHasNoPrice, false);
+        }
+
         boolean zeroing() {
             return update.price() == null && update.availableQuantity() != null
                     && update.availableQuantity() == 0;
@@ -140,10 +148,33 @@ class EbayRepricingRecovery {
                         ? withdrawGroup(target)
                         : failed(target, result.error() + "（同组仍有尺码有得物价，未整组下架）");
             }
+            if (hasCode(result, "25004") && target.restockWhenEmpty() && target.update().price() != null
+                    && target.update().availableQuantity() == null) {
+                return restockAndReprice(target);
+            }
             if (hasCode(result, "25097")) {
                 return removedByEbay(target);
             }
             return failed(target, result.error());
+        }
+
+        /**
+         * offer 库存已是 0、整条 listing 没有有货尺码时 eBay 拒绝只改价（25004）。这个尺码本轮有得物价，
+         * 按「有价就恢复库存」的规则带上库存 1 再改一次，listing 随之恢复在售。
+         */
+        private Resolution restockAndReprice(Target target) {
+            OfferPriceQuantity original = target.update();
+            Target restocked = new Target(new OfferPriceQuantity(original.sku(), original.offerId(), original.price(),
+                    original.currency(), RESTOCK_QUANTITY), target.styleId(), target.region(), target.groupHasNoPrice(),
+                    false);
+            OfferUpdateResult retry = retryTransient(List.of(restocked), updateWithSplit(List.of(restocked)))
+                    .get(offerId(target));
+            if (retry != null && retry.success()) {
+                return new Resolution(offerId(target), Kind.UPDATED, null,
+                        "eBay上该尺码库存为0、整条链接无货，已补库存" + RESTOCK_QUANTITY + "并改价");
+            }
+            return failed(target, (retry == null ? "eBay未返回该offer的处理结果" : retry.error())
+                    + "（eBay上库存为0，补库存后仍失败）");
         }
 
         private Resolution withdrawGroup(Target target) {
