@@ -572,6 +572,58 @@ class EbayProfitPriceServiceTest {
     }
 
     @Test
+    void profitRulesWithPromoSwitchDeductSubsidyAndPersistParams() {
+        List<BigDecimal> freights = java.util.Collections.nCopies(5, new BigDecimal("25"));
+        EbayProfitPriceService.Rules promo = EbayProfitPriceService.Rules.of(freights, freights,
+                new BigDecimal("450"), new BigDecimal("-30"), new BigDecimal("-30"), null, null, null,
+                new BigDecimal("15"), new BigDecimal("70"), List.of());
+        assertThat(promo.subsidyRate()).isEqualByComparingTo("0.105");
+        assertThat(rules(null, null, null, List.of()).subsidyRate()).isEqualByComparingTo("0");
+
+        doAnswer(invocation -> {
+            ((TaskDO) invocation.getArgument(0)).setId(67L);
+            return 1;
+        }).when(taskMapper).insert(any(TaskDO.class));
+        assertThat(service.start(1, promo)).isEqualTo(67L);
+        ArgumentCaptor<TaskDO> created = ArgumentCaptor.forClass(TaskDO.class);
+        verify(taskMapper).insert(created.capture());
+        assertThat(created.getValue().getTaskType()).isEqualTo(EbayProfitPriceService.TASK_TYPE);
+        com.alibaba.fastjson.JSONObject params = com.alibaba.fastjson.JSONObject.parseObject(
+                created.getValue().getParams());
+        assertThat(params.getBigDecimal("discountPercent")).isEqualByComparingTo("15");
+        assertThat(params.getBigDecimal("sellerSharePercent")).isEqualByComparingTo("70");
+        assertThat(params.getBigDecimal("sellerSubsidyRate")).isEqualByComparingTo("0.105");
+        // 服务重启后按参数恢复，活动折扣不能丢。
+        assertThat(EbayProfitPriceService.Rules.fromParams(params, List.of()).subsidyRate())
+                .isEqualByComparingTo("0.105");
+
+        when(listingMapper.selectActive()).thenReturn(List.of(listing("SKU-A", "offer-A", "AAA-1", "HK")));
+        when(marketingClient.getRunningAdRates()).thenReturn(Map.of());
+        when(poisonClient.batchQueryPrice(anyList())).thenReturn(List.of(poison("AAA-1", 1000)));
+        pages(List.of(sku("SKU-A", "L-A", "300", 1)));
+        service.runSingleRound(7L, 1, promo, promo.subsidyRate(), new AtomicBoolean());
+        BigDecimal expected = EbayProfitPriceService.minimumProfitablePrice(new BigDecimal("1000"), BigDecimal.ZERO,
+                new BigDecimal("0.105"), new BigDecimal("-30"), RATE, FREIGHT);
+        verify(sellClient).bulkUpdatePriceQuantity(argThat(updates -> updates.size() == 1
+                && updates.get(0).price().compareTo(expected) == 0));
+        assertThat(results().get("SKU-A")).contains("活动补贴10.5%");
+    }
+
+    @Test
+    void profitRulesRejectIncompleteOrInvalidPromo() {
+        List<BigDecimal> freights = java.util.Collections.nCopies(5, new BigDecimal("25"));
+        assertThatThrownBy(() -> EbayProfitPriceService.Rules.of(freights, freights, new BigDecimal("450"),
+                BigDecimal.ONE, BigDecimal.ONE, null, null, null, new BigDecimal("15"), null, List.of()))
+                .hasMessageContaining("同时填写");
+        assertThatThrownBy(() -> EbayProfitPriceService.Rules.of(freights, freights, new BigDecimal("450"),
+                BigDecimal.ONE, BigDecimal.ONE, null, null, null, new BigDecimal("100"), new BigDecimal("70"),
+                List.of())).hasMessageContaining("活动折扣");
+        assertThatThrownBy(() -> EbayProfitPriceService.Rules.of(freights, freights, new BigDecimal("450"),
+                BigDecimal.ONE, BigDecimal.ONE, null, null, null, new BigDecimal("15"), new BigDecimal("101"),
+                List.of())).hasMessageContaining("卖家承担");
+    }
+
+    @Test
     void refusesToStartWhileLegacyPriceSyncRunning() {
         when(taskMapper.selectRunningTask("ebay", EbayPriceSyncService.TASK_TYPE, "running"))
                 .thenReturn(new TaskDO());

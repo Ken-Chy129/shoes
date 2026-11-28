@@ -89,10 +89,7 @@ describe('eBay bulk listing task UI', () => {
 
     expect(options).toContain("ebay_profit_price: 'eBay盈利改价'");
     expect(page).toContain("createTaskType === 'ebay_profit_price'");
-    expect(page).toContain('request(promo ? TASK_API.EBAY_START_PROMO_PROFIT_PRICE : TASK_API.EBAY_START_PROFIT_PRICE');
-    expect(page).toContain("formData.append('defaultProfit'");
-    expect(page).toContain("formData.append('freight'");
-    expect(page).toContain('name="profitFreight"');
+    expect(page).toContain('request(TASK_API.EBAY_START_PROFIT_PRICE');
     expect(page).toContain('只有得物没价格才将库存置0');
     expect(service).toContain("EBAY_START_PROFIT_PRICE = '/api/task/ebay/startProfitPrice'");
     expect(service).toContain("EBAY_PROFIT_TARGET_TEMPLATE = '/api/task/ebay/profitTargetTemplate'");
@@ -106,14 +103,18 @@ describe('eBay bulk listing task UI', () => {
     expect(service).toContain("EBAY_SPECIAL_FREIGHT_LIST = '/api/task/ebay/specialFreight/list'");
   });
 
-  it('offers eBay promo repricing with discount and seller share inputs', () => {
+  it('merges promo repricing into profit repricing as an optional discount switch', () => {
     const page = fs.readFileSync(path.join(__dirname, 'index.tsx'), 'utf8');
     const options = fs.readFileSync(path.join(__dirname, 'taskOptions.ts'), 'utf8');
     const service = fs.readFileSync(path.resolve(__dirname, '../../../services/task.ts'), 'utf8');
+    // 历史任务仍显示中文名，但新建任务下拉里不再单独提供活动改价。
     expect(options).toContain("ebay_promo_profit_price: 'eBay活动改价'");
-    expect(page).toContain("createTaskType === 'ebay_promo_profit_price'");
+    expect(options).not.toContain("value: 'ebay_promo_profit_price'");
+    expect(service).not.toContain('startPromoProfitPrice');
+    expect(page).toContain('name="promoEnabled"');
     expect(page).toContain('name="promoDiscountPercent"');
     expect(page).toContain('name="promoSellerSharePercent"');
-    expect(service).toContain("EBAY_START_PROMO_PROFIT_PRICE = '/api/task/ebay/startPromoProfitPrice'");
+    expect(page).toContain("if (values.promoEnabled) {");
+    expect(page).toContain("formData.append('sellerSharePercent', String(values.promoSellerSharePercent))");
   });
 });

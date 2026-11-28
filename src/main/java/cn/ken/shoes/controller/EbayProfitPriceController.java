@@ -24,7 +24,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.function.Function;
 
-/** eBay 盈利改价 / 活动改价（含广告费）：默认目标盈利 + 可选的按货号目标盈利 Excel。 */
+/** eBay 盈利改价（含广告费，可选活动折扣）：分段运费、两档盈利 + 可选的按货号/尺码设置 Excel。 */
 @RestController
 @RequestMapping("task/ebay")
 public class EbayProfitPriceController {
@@ -38,7 +38,8 @@ public class EbayProfitPriceController {
 
     /**
      * 盈利改价：运费按 AG/非AG 各 5 个尺码段（逗号分隔），目标盈利按得物价阈值分两档；
-     * 可选广告费率调整、低价引流，以及「货号或物品编号/尺码/目标盈利或不动」表格。
+     * 可选广告费率调整、低价引流、活动折扣（到手金额再扣卖家承担的折扣补贴 = 标价 × 折扣% × 卖家承担%），
+     * 以及「货号或物品编号/尺码/目标盈利或不动」表格。
      */
     @PostMapping("startProfitPrice")
     public Result<String> startProfitPrice(@RequestParam("intervalHours") long intervalHours,
@@ -50,22 +51,12 @@ public class EbayProfitPriceController {
                                            @RequestParam(value = "adRateAdjust", required = false) BigDecimal adRateAdjust,
                                            @RequestParam(value = "leadMinSkuCount", required = false) Integer leadMinSkuCount,
                                            @RequestParam(value = "leadProfit", required = false) BigDecimal leadProfit,
+                                           @RequestParam(value = "discountPercent", required = false) BigDecimal discountPercent,
+                                           @RequestParam(value = "sellerSharePercent", required = false) BigDecimal sellerSharePercent,
                                            @RequestParam(value = "file", required = false) MultipartFile file) {
         return startWithOverrides(file, EbayProfitRuleExcel.class, rows -> profitPriceService.start(intervalHours,
                 EbayProfitPriceService.Rules.of(agFreights, nonAgFreights, profitThreshold, profitLow, profitHigh,
-                        adRateAdjust, leadMinSkuCount, leadProfit, rows)));
-    }
-
-    /** eBay 活动改价：在盈利改价基础上，到手金额再扣卖家承担的折扣补贴（标价 × 折扣% × 卖家承担%）。 */
-    @PostMapping("startPromoProfitPrice")
-    public Result<String> startPromoProfitPrice(@RequestParam("intervalHours") long intervalHours,
-                                                @RequestParam("defaultProfit") BigDecimal defaultProfit,
-                                                @RequestParam("freight") BigDecimal freight,
-                                                @RequestParam("discountPercent") BigDecimal discountPercent,
-                                                @RequestParam("sellerSharePercent") BigDecimal sellerSharePercent,
-                                                @RequestParam(value = "file", required = false) MultipartFile file) {
-        return startWithOverrides(file, EbayProfitTargetExcel.class, rows -> profitPriceService.startPromo(intervalHours,
-                defaultProfit, freight, discountPercent, sellerSharePercent, rows));
+                        adRateAdjust, leadMinSkuCount, leadProfit, discountPercent, sellerSharePercent, rows)));
     }
 
     private <T> Result<String> startWithOverrides(MultipartFile file, Class<T> head, Function<List<T>, Long> starter) {
@@ -85,7 +76,7 @@ public class EbayProfitPriceController {
         try {
             Long taskId = starter.apply(rows);
             if (taskId == null) {
-                return Result.buildError("eBay盈利改价、活动改价、定时改价任务互斥，已有改价任务正在运行，请先停止");
+                return Result.buildError("eBay盈利改价、定时改价任务互斥，已有改价任务正在运行，请先停止");
             }
             return Result.buildSuccess(String.valueOf(taskId));
         } catch (IllegalArgumentException e) {

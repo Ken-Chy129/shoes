@@ -2,7 +2,6 @@ const STORAGE_PREFIX = 'shoes.ebayRepricePreset.v1.';
 const FREIGHT_BUCKET_COUNT = 5;
 const REMEMBERED_TASK_TYPES = new Set([
     'ebay_profit_price',
-    'ebay_promo_profit_price',
     'ebay_price_sync',
 ]);
 
@@ -66,6 +65,10 @@ const extractEbayRepriceFormValues = (taskType, values) => {
         const leadMinSkuCount = values.leadEnabled ? toFiniteNumber(values.leadMinSkuCount) : null;
         const leadProfit = values.leadEnabled ? toFiniteNumber(values.leadProfit) : null;
         const leadEnabled = Boolean(values.leadEnabled) && leadMinSkuCount !== null && leadProfit !== null;
+        const promoDiscountPercent = values.promoEnabled ? toFiniteNumber(values.promoDiscountPercent) : null;
+        const promoSellerSharePercent = values.promoEnabled ? toFiniteNumber(values.promoSellerSharePercent) : null;
+        const promoEnabled = Boolean(values.promoEnabled)
+            && promoDiscountPercent !== null && promoSellerSharePercent !== null;
 
         return {
             profitIntervalHours,
@@ -79,30 +82,9 @@ const extractEbayRepriceFormValues = (taskType, values) => {
             leadEnabled,
             leadMinSkuCount: leadEnabled ? leadMinSkuCount : undefined,
             leadProfit: leadEnabled ? leadProfit : undefined,
-        };
-    }
-
-    if (taskType === 'ebay_promo_profit_price') {
-        const profitIntervalHours = toFiniteNumber(values.profitIntervalHours);
-        const promoDiscountPercent = toFiniteNumber(values.promoDiscountPercent);
-        const promoSellerSharePercent = toFiniteNumber(values.promoSellerSharePercent);
-        const defaultProfit = toFiniteNumber(values.defaultProfit);
-        const profitFreight = toFiniteNumber(values.profitFreight);
-        if (
-            profitIntervalHours === null ||
-            promoDiscountPercent === null ||
-            promoSellerSharePercent === null ||
-            defaultProfit === null ||
-            profitFreight === null
-        ) {
-            return null;
-        }
-        return {
-            profitIntervalHours,
-            promoDiscountPercent,
-            promoSellerSharePercent,
-            defaultProfit,
-            profitFreight,
+            promoEnabled,
+            promoDiscountPercent: promoEnabled ? promoDiscountPercent : undefined,
+            promoSellerSharePercent: promoEnabled ? promoSellerSharePercent : undefined,
         };
     }
 
@@ -139,6 +121,8 @@ const parseEbayRepriceTaskParams = (taskType, rawParams) => {
         const adRateAdjust = toFiniteNumber(params.adRateAdjust);
         const leadMinSkuCount = toFiniteNumber(params.leadMinSkuCount);
         const leadProfit = toFiniteNumber(params.leadProfit);
+        const promoDiscountPercent = toFiniteNumber(params.discountPercent);
+        const promoSellerSharePercent = toFiniteNumber(params.sellerSharePercent);
         return extractEbayRepriceFormValues(taskType, {
             profitIntervalHours: params.intervalHours ?? 1,
             agFreights: params.agFreights,
@@ -151,16 +135,9 @@ const parseEbayRepriceTaskParams = (taskType, rawParams) => {
             leadEnabled: leadMinSkuCount !== null && leadProfit !== null,
             leadMinSkuCount,
             leadProfit,
-        });
-    }
-
-    if (taskType === 'ebay_promo_profit_price') {
-        return extractEbayRepriceFormValues(taskType, {
-            profitIntervalHours: params.intervalHours ?? 1,
-            promoDiscountPercent: params.discountPercent,
-            promoSellerSharePercent: params.sellerSharePercent,
-            defaultProfit: params.defaultProfit,
-            profitFreight: params.freight,
+            promoEnabled: promoDiscountPercent !== null && promoSellerSharePercent !== null,
+            promoDiscountPercent,
+            promoSellerSharePercent,
         });
     }
 

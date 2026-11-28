@@ -99,7 +99,6 @@ enum TASK_API {
     EBAY_SPECIAL_FREIGHT_IMPORT = '/api/task/ebay/specialFreight/import',
     EBAY_SPECIAL_FREIGHT_TEMPLATE = '/api/task/ebay/specialFreight/template',
     // eBay 活动改价：盈利改价基础上，到手再扣卖家承担的折扣补贴（标价 × 折扣% × 卖家承担%）
-    EBAY_START_PROMO_PROFIT_PRICE = '/api/task/ebay/startPromoProfitPrice',
     // eBay 刊登管理：获取刊登 / 按编号下架 / 按编号重新上架 / 指定尺码改价
     EBAY_START_FETCH_LISTINGS = '/api/task/ebay/startFetchListings',
     EBAY_START_END_LISTINGS = '/api/task/ebay/startEndListings',

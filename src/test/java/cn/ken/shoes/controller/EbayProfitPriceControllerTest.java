@@ -18,7 +18,7 @@ class EbayProfitPriceControllerTest {
         List<BigDecimal> ag = List.of(bd("30"), bd("35"), bd("40"), bd("45"), bd("50"));
         List<BigDecimal> nonAg = List.of(bd("36"), bd("42"), bd("48"), bd("54"), bd("60"));
         var result = new EbayProfitPriceController(service).startProfitPrice(1, ag, nonAg, bd("500"),
-                bd("30"), bd("80"), bd("-2"), 6, bd("-20"), null);
+                bd("30"), bd("80"), bd("-2"), 6, bd("-20"), null, null, null);
         assertThat(result.getSuccess()).isTrue();
         assertThat(result.getData()).isEqualTo("99");
         verify(service).start(eq(1L), argThat((EbayProfitPriceService.Rules r) -> r.agFreights().equals(ag)
@@ -29,7 +29,7 @@ class EbayProfitPriceControllerTest {
     void rejectsWrongFreightCount() {
         EbayProfitPriceService service = mock(EbayProfitPriceService.class);
         var result = new EbayProfitPriceController(service).startProfitPrice(1, List.of(bd("30")),
-                List.of(bd("30")), bd("500"), bd("30"), bd("80"), null, null, null, null);
+                List.of(bd("30")), bd("500"), bd("30"), bd("80"), null, null, null, null, null, null);
         assertThat(result.getSuccess()).isFalse();
         verify(service, never()).start(anyLong(), any(EbayProfitPriceService.Rules.class));
     }
@@ -39,16 +39,25 @@ class EbayProfitPriceControllerTest {
     }
 
     @Test
-    void startsPromoTaskWithDiscountParams() {
+    void startsProfitTaskWithPromoDiscount() {
         EbayProfitPriceService service = mock(EbayProfitPriceService.class);
-        BigDecimal target = new BigDecimal("-30");
-        BigDecimal freight = new BigDecimal("25");
-        BigDecimal discount = new BigDecimal("15");
-        BigDecimal share = new BigDecimal("70");
-        when(service.startPromo(1, target, freight, discount, share, List.of())).thenReturn(77L);
-        var result = new EbayProfitPriceController(service)
-                .startPromoProfitPrice(1, target, freight, discount, share, null);
+        when(service.start(eq(1L), any(EbayProfitPriceService.Rules.class))).thenReturn(77L);
+        List<BigDecimal> freights = List.of(bd("25"), bd("25"), bd("25"), bd("25"), bd("25"));
+        var result = new EbayProfitPriceController(service).startProfitPrice(1, freights, freights, bd("500"),
+                bd("-30"), bd("-30"), null, null, null, bd("15"), bd("70"), null);
         assertThat(result.getSuccess()).isTrue();
         assertThat(result.getData()).isEqualTo("77");
+        verify(service).start(eq(1L), argThat((EbayProfitPriceService.Rules r) ->
+                r.discountPercent().compareTo(bd("15")) == 0 && r.subsidyRate().compareTo(bd("0.105")) == 0));
+    }
+
+    @Test
+    void rejectsPromoDiscountWithoutSellerShare() {
+        EbayProfitPriceService service = mock(EbayProfitPriceService.class);
+        List<BigDecimal> freights = List.of(bd("25"), bd("25"), bd("25"), bd("25"), bd("25"));
+        var result = new EbayProfitPriceController(service).startProfitPrice(1, freights, freights, bd("500"),
+                bd("-30"), bd("-30"), null, null, null, bd("15"), null, null);
+        assertThat(result.getSuccess()).isFalse();
+        verify(service, never()).start(anyLong(), any(EbayProfitPriceService.Rules.class));
     }
 }

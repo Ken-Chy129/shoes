@@ -32,7 +32,6 @@ export const EBAY_TASK_OPTIONS = [
   {label: TASK_TYPE_LABELS.ebay_poison_listing, value: 'ebay_poison_listing'},
   {label: TASK_TYPE_LABELS.ebay_price_sync, value: 'ebay_price_sync'},
   {label: TASK_TYPE_LABELS.ebay_profit_price, value: 'ebay_profit_price'},
-  {label: TASK_TYPE_LABELS.ebay_promo_profit_price, value: 'ebay_promo_profit_price'},
   {label: TASK_TYPE_LABELS.ebay_delist, value: 'ebay_delist'},
   {label: TASK_TYPE_LABELS.ebay_zero_stock, value: 'ebay_zero_stock'},
   {label: TASK_TYPE_LABELS.ebay_fetch_orders, value: 'ebay_fetch_orders'},

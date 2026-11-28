@@ -62,9 +62,9 @@ import java.util.function.LongConsumer;
  * 广告费率取运行中按成交付费活动里该商品的实际费率，不在活动里按 0；得物无价时清零库存。
  * 只处理港区商品。按 GetSellerList 分页：拉一页、处理一页、写回一页，再拉下一页。
  *
- * <p>同一套逻辑还承载「eBay活动改价」（{@link #PROMO_TASK_TYPE}）：eBay 折扣活动里买家按折扣付款，
- * 折扣部分卖家承担一定比例（如 15% 折扣、卖家承担 7 成 = 标价的 10.5%），这部分之后从货款扣回。
- * 活动改价在到手金额里额外扣掉这笔补贴，其余算法与盈利改价完全一致。
+ * <p>可选「活动折扣」：eBay 折扣活动里买家按折扣付款，折扣部分卖家承担一定比例
+ * （如 15% 折扣、卖家承担 7 成 = 标价的 10.5%），这部分之后从货款扣回；开启后到手金额额外扣掉这笔补贴，
+ * 其余算法不变。旧版独立的「eBay活动改价」（{@link #PROMO_TASK_TYPE}）已合并进来，只保留恢复历史任务的能力。
  *
  * <p>盈利改价按 {@link Rules} 给每个 SKU 单独定运费、目标盈利和广告费率：
  * <ul>
@@ -72,7 +72,7 @@ import java.util.function.LongConsumer;
  *   <li>目标盈利：任务表格（可填「不动」跳过）→ 低价引流 SKU → 按得物价阈值取两档之一；</li>
  *   <li>广告费率：投了广告的商品按实际费率加减调整值计算（不改 eBay 上的真实费率）。</li>
  * </ul>
- * 活动改价用 {@link Rules#flat} 退化为单一运费、单一盈利，行为不变。
+ * 旧版活动改价用 {@link Rules#flat} 退化为单一运费、单一盈利，行为不变。
  */
 @Slf4j
 @Service
@@ -187,7 +187,7 @@ public class EbayProfitPriceService {
                 rows.add(new EbayProfitRuleExcel(styleId, "", profit.toPlainString())));
         List<BigDecimal> freights = Collections.nCopies(SIZE_BUCKETS, freight);
         return start(intervalHours, Rules.of(freights, freights, BigDecimal.ZERO, defaultProfit, defaultProfit,
-                null, null, null, rows));
+                null, null, null, null, null, rows));
     }
 
     /** @return 任务ID；任一改价任务正在运行时返回 null */
@@ -201,7 +201,8 @@ public class EbayProfitPriceService {
     }
 
     /**
-     * 启动「eBay活动改价」：卖家承担的补贴 = 标价 × 折扣% × 卖家承担%，在到手金额里扣除。
+     * 启动旧版「eBay活动改价」（单一运费/盈利 + 活动补贴）。新建任务已改为盈利改价里的「活动折扣」开关，
+     * 这里只用于恢复改造前创建、仍在运行的活动改价任务。卖家承担的补贴 = 标价 × 折扣% × 卖家承担%，在到手金额里扣除。
      *
      * @param discountPercent    活动折扣百分数（15 表示买家少付 15%）
      * @param sellerSharePercent 折扣部分卖家承担的百分数（70 表示卖家承担 7 成）
@@ -228,7 +229,8 @@ public class EbayProfitPriceService {
                 .fluentPut("sellerSharePercent", mode.sellerSharePercent())
                 .fluentPut("sellerSubsidyRate", mode.subsidyRate())
                 .fluentPut("overrideCount", snapshot.size());
-        return start(mode, intervalHours, Rules.flat(defaultProfit, freight, targets), params, taskId -> {
+        return start(mode, intervalHours, Rules.flat(defaultProfit, freight, targets)
+                .withPromo(discountPercent, sellerSharePercent), params, taskId -> {
             if (!snapshot.isEmpty()) {
                 snapshotStore.saveEbayProfitTargets(taskId, snapshot);
             }
@@ -291,7 +293,7 @@ public class EbayProfitPriceService {
             while (!handle.cancelled.get()) {
                 round++;
                 try {
-                    runSingleRound(taskId, round, rules, mode.subsidyRate(), handle.cancelled);
+                    runSingleRound(taskId, round, rules, rules.subsidyRate(), handle.cancelled);
                     taskMapper.updateTaskRound(taskId, round);
                 } catch (TaskCancelledException | java.util.concurrent.CancellationException e) {
                     break;
@@ -440,7 +442,7 @@ public class EbayProfitPriceService {
         }
     }
 
-    /** 任务模式：盈利改价（无补贴）或活动改价（扣卖家承担的折扣补贴）。 */
+    /** 任务类型：盈利改价，或旧版活动改价（仅恢复历史任务用）；补贴率本身由 {@link Rules#subsidyRate()} 决定。 */
     record Mode(String taskType, BigDecimal discountPercent, BigDecimal sellerSharePercent,
                 BigDecimal subsidyRate) {
         static final Mode PROFIT = new Mode(TASK_TYPE, null, null, BigDecimal.ZERO);
@@ -1482,23 +1484,57 @@ public class EbayProfitPriceService {
      * @param profitThreshold 得物价 ≤ 它用 profitLow，否则用 profitHigh
      * @param adRateAdjust    广告费率加减的百分点，只作用于投了广告的商品；null 为不调整
      * @param leadMinSkuCount 低价引流：链接有价 SKU 数 ≥ 它才选引流 SKU；null 为不开
+     * @param discountPercent    活动折扣百分数（15 表示买家少付 15%）；null 为不在活动中
+     * @param sellerSharePercent 折扣部分卖家承担的百分数；与 discountPercent 同时为空或同时有值
      */
     public record Rules(List<BigDecimal> agFreights, List<BigDecimal> nonAgFreights, BigDecimal profitThreshold,
                         BigDecimal profitLow, BigDecimal profitHigh, BigDecimal adRateAdjust,
-                        Integer leadMinSkuCount, BigDecimal leadProfit, Map<String, BigDecimal> targets,
-                        boolean profitRules) {
+                        Integer leadMinSkuCount, BigDecimal leadProfit, BigDecimal discountPercent,
+                        BigDecimal sellerSharePercent, Map<String, BigDecimal> targets, boolean profitRules) {
 
         static Rules flat(BigDecimal profit, BigDecimal freight, Map<String, BigDecimal> styleTargets) {
             List<BigDecimal> freights = Collections.nCopies(SIZE_BUCKETS, freight);
             Map<String, BigDecimal> targets = new HashMap<>();
             styleTargets.forEach((styleId, value) -> targets.put(ruleKey(styleId, null), value));
-            return new Rules(freights, freights, BigDecimal.ZERO, profit, profit, null, null, null, targets, false);
+            return new Rules(freights, freights, BigDecimal.ZERO, profit, profit, null, null, null, null, null,
+                    targets, false);
+        }
+
+        /** 带上活动折扣（校验后）；两个参数都为空表示不在活动中。 */
+        Rules withPromo(BigDecimal discount, BigDecimal sellerShare) {
+            if (discount == null && sellerShare == null) {
+                return new Rules(agFreights, nonAgFreights, profitThreshold, profitLow, profitHigh, adRateAdjust,
+                        leadMinSkuCount, leadProfit, null, null, targets, profitRules);
+            }
+            validatePromo(discount, sellerShare);
+            return new Rules(agFreights, nonAgFreights, profitThreshold, profitLow, profitHigh, adRateAdjust,
+                    leadMinSkuCount, leadProfit, discount, sellerShare, targets, profitRules);
+        }
+
+        /** 卖家承担的活动补贴占标价比例（0.105 表示 10.5%），不在活动中为 0。 */
+        public BigDecimal subsidyRate() {
+            if (discountPercent == null || sellerSharePercent == null) {
+                return BigDecimal.ZERO;
+            }
+            return discountPercent.multiply(sellerSharePercent).divide(new BigDecimal("10000"));
         }
 
         /** 校验并解析启动参数；rows 为「货号或物品编号、尺码、目标盈利/不动」表格，可为空。 */
         public static Rules of(List<BigDecimal> agFreights, List<BigDecimal> nonAgFreights, BigDecimal profitThreshold,
                                BigDecimal profitLow, BigDecimal profitHigh, BigDecimal adRateAdjust,
                                Integer leadMinSkuCount, BigDecimal leadProfit, List<EbayProfitRuleExcel> rows) {
+            return of(agFreights, nonAgFreights, profitThreshold, profitLow, profitHigh, adRateAdjust,
+                    leadMinSkuCount, leadProfit, null, null, rows);
+        }
+
+        /**
+         * 同上，另带可选的活动折扣：开启后到手金额再扣卖家承担的补贴（标价 × 折扣% × 卖家承担%）。
+         * discountPercent 与 sellerSharePercent 须同时为空（不在活动中）或同时填写。
+         */
+        public static Rules of(List<BigDecimal> agFreights, List<BigDecimal> nonAgFreights, BigDecimal profitThreshold,
+                               BigDecimal profitLow, BigDecimal profitHigh, BigDecimal adRateAdjust,
+                               Integer leadMinSkuCount, BigDecimal leadProfit, BigDecimal discountPercent,
+                               BigDecimal sellerSharePercent, List<EbayProfitRuleExcel> rows) {
             requireFreights(agFreights, "AG");
             requireFreights(nonAgFreights, "非AG");
             if (profitThreshold == null || profitThreshold.signum() < 0 || profitThreshold.compareTo(MAX_PROFIT) > 0) {
@@ -1518,8 +1554,12 @@ public class EbayProfitPriceService {
                 }
                 requireProfit(leadProfit, "引流目标盈利");
             }
+            if ((discountPercent == null) != (sellerSharePercent == null)) {
+                throw new IllegalArgumentException("活动折扣需要同时填写折扣和卖家承担比例");
+            }
             return new Rules(List.copyOf(agFreights), List.copyOf(nonAgFreights), profitThreshold, profitLow,
-                    profitHigh, adRateAdjust, leadMinSkuCount, leadProfit, parseRuleRows(rows), true);
+                    profitHigh, adRateAdjust, leadMinSkuCount, leadProfit, null, null, parseRuleRows(rows), true)
+                    .withPromo(discountPercent, sellerSharePercent);
         }
 
         /** 从任务参数恢复（服务重启）；表格行存在快照里。 */
@@ -1528,7 +1568,8 @@ public class EbayProfitPriceService {
                     params.getJSONArray("nonAgFreights").toJavaList(BigDecimal.class),
                     params.getBigDecimal("profitThreshold"), params.getBigDecimal("profitLow"),
                     params.getBigDecimal("profitHigh"), params.getBigDecimal("adRateAdjust"),
-                    params.getInteger("leadMinSkuCount"), params.getBigDecimal("leadProfit"), rows);
+                    params.getInteger("leadMinSkuCount"), params.getBigDecimal("leadProfit"),
+                    params.getBigDecimal("discountPercent"), params.getBigDecimal("sellerSharePercent"), rows);
         }
 
         JSONObject params() {
@@ -1543,6 +1584,11 @@ public class EbayProfitPriceService {
             }
             if (leadMinSkuCount != null) {
                 params.fluentPut("leadMinSkuCount", leadMinSkuCount).fluentPut("leadProfit", leadProfit);
+            }
+            if (discountPercent != null) {
+                params.fluentPut("discountPercent", discountPercent)
+                        .fluentPut("sellerSharePercent", sellerSharePercent)
+                        .fluentPut("sellerSubsidyRate", subsidyRate());
             }
             return params.fluentPut("ruleCount", targets.size());
         }

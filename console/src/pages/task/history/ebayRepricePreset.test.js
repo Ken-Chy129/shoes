@@ -21,9 +21,10 @@ const createMemoryStorage = () => {
 };
 
 describe('eBay repricing last-applied preset persistence', () => {
-    it('remembers the three eBay repricing task types and ignores unrelated ones', () => {
+    it('remembers the eBay repricing task types and ignores unrelated ones', () => {
         expect(isRememberedEbayRepriceTask('ebay_profit_price')).toBe(true);
-        expect(isRememberedEbayRepriceTask('ebay_promo_profit_price')).toBe(true);
+        // 活动改价已合并进盈利改价（活动折扣开关），不再单独记忆。
+        expect(isRememberedEbayRepriceTask('ebay_promo_profit_price')).toBe(false);
         expect(isRememberedEbayRepriceTask('ebay_price_sync')).toBe(true);
         expect(isRememberedEbayRepriceTask('ebay_bulk_listing')).toBe(false);
         expect(isRememberedEbayRepriceTask('price_down')).toBe(false);
@@ -51,6 +52,9 @@ describe('eBay repricing last-applied preset persistence', () => {
             leadEnabled: true,
             leadMinSkuCount: 4,
             leadProfit: -10,
+            promoEnabled: true,
+            promoDiscountPercent: 15,
+            promoSellerSharePercent: 70,
             ebayProfitExcel: [{name: 'rules.xlsx'}],
         };
 
@@ -72,6 +76,9 @@ describe('eBay repricing last-applied preset persistence', () => {
                 leadEnabled: true,
                 leadMinSkuCount: 4,
                 leadProfit: -10,
+                promoEnabled: true,
+                promoDiscountPercent: 15,
+                promoSellerSharePercent: 70,
             },
         });
         expect(restored.values.ebayProfitExcel).toBeUndefined();
@@ -90,8 +97,14 @@ describe('eBay repricing last-applied preset persistence', () => {
             leadEnabled: false,
             leadMinSkuCount: 3,
             leadProfit: 0,
+            promoEnabled: false,
+            promoDiscountPercent: 15,
+            promoSellerSharePercent: 70,
         });
 
+        expect(extracted.promoEnabled).toBe(false);
+        expect(extracted.promoDiscountPercent).toBeUndefined();
+        expect(extracted.promoSellerSharePercent).toBeUndefined();
         expect(extracted.adRateAdjustEnabled).toBe(false);
         expect(extracted.adRateAdjust).toBeUndefined();
         expect(extracted.leadEnabled).toBe(false);
@@ -99,7 +112,7 @@ describe('eBay repricing last-applied preset persistence', () => {
         expect(extracted.leadProfit).toBeUndefined();
     });
 
-    it('parses server task params JSON for profit, promo, and price-sync tasks', () => {
+    it('parses server task params JSON for profit (with promo discount) and price-sync tasks', () => {
         const profitParams = JSON.stringify({
             intervalHours: 3,
             agFreights: [18, 22, 26, 30, 38],
@@ -110,6 +123,9 @@ describe('eBay repricing last-applied preset persistence', () => {
             adRateAdjust: 2,
             leadMinSkuCount: 5,
             leadProfit: 0,
+            discountPercent: 15,
+            sellerSharePercent: 70,
+            sellerSubsidyRate: 0.105,
             ruleCount: 12,
         });
         expect(parseEbayRepriceTaskParams('ebay_profit_price', profitParams)).toEqual({
@@ -124,6 +140,9 @@ describe('eBay repricing last-applied preset persistence', () => {
             leadEnabled: true,
             leadMinSkuCount: 5,
             leadProfit: 0,
+            promoEnabled: true,
+            promoDiscountPercent: 15,
+            promoSellerSharePercent: 70,
         });
 
         // Legacy profit task without 5-bucket freights should be ignored cleanly.
@@ -134,18 +153,8 @@ describe('eBay repricing last-applied preset persistence', () => {
         }))).toBeNull();
 
         expect(parseEbayRepriceTaskParams('ebay_promo_profit_price', JSON.stringify({
-            intervalHours: 2,
-            discountPercent: 15,
-            sellerSharePercent: 70,
-            defaultProfit: -20,
-            freight: 28,
-        }))).toEqual({
-            profitIntervalHours: 2,
-            promoDiscountPercent: 15,
-            promoSellerSharePercent: 70,
-            defaultProfit: -20,
-            profitFreight: 28,
-        });
+            intervalHours: 2, discountPercent: 15, sellerSharePercent: 70, defaultProfit: -20, freight: 28,
+        }))).toBeNull();
 
         expect(parseEbayRepriceTaskParams('ebay_price_sync', JSON.stringify({
             intervalHours: 4,
