@@ -36,6 +36,13 @@
         ORDER BY sku
     </select>
 
+    <select id="selectEnded" resultType="cn.ken.shoes.model.entity.EbayListingDO">
+        SELECT <include refid="columns"/>
+        FROM ebay_listing
+        WHERE status = 'ended'
+        ORDER BY sku
+    </select>
+
     <select id="selectAll" resultType="cn.ken.shoes.model.entity.EbayListingDO">
         SELECT <include refid="columns"/>
         FROM ebay_listing

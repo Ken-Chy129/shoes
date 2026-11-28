@@ -724,6 +724,99 @@ class EbayProfitPriceServiceTest {
     }
 
     @Test
+    void repricesRelistedCopyWhoseStyleOnlyHasEndedMappings() {
+        when(listingMapper.selectActive()).thenReturn(List.of(listing("SKU-A", "offer-A", "AAA-1", "HK")));
+        EbayListingDO ended = listing("EBAY-DH-EU42", "offer-old", "DH9761-301", "hk");
+        ended.setListingId("L-OLD");
+        ended.setStatus("ended");
+        when(listingMapper.selectEnded()).thenReturn(List.of(ended));
+        when(marketingClient.getRunningAdRates()).thenReturn(Map.of());
+        when(poisonClient.batchQueryPrice(anyList())).thenReturn(List.of(poison("DH9761-301", 500)));
+        String group = EbayListingFactory.inventoryGroupKey("DH9761-301", cn.ken.shoes.model.ebay.EbayListingRegion.HK);
+        pages(List.of(new EbayTradingApiClient.ActiveSku("EBAY-DH-EU42", "L-COPY", new BigDecimal("150"), 1,
+                group, "Nike Dunk Low DH9761-301", "HK")));
+
+        service.runSingleRound(7L, 1, new BigDecimal("100"), Map.of(), new AtomicBoolean());
+
+        ArgumentCaptor<List<EbayTradingApiClient.InventoryRevision>> revisions = ArgumentCaptor.forClass(List.class);
+        verify(tradingClient).reviseInventoryStatus(revisions.capture());
+        assertThat(revisions.getValue().getFirst().itemId()).isEqualTo("L-COPY");
+        assertThat(revisions.getValue().getFirst().sku()).isEqualTo("EBAY-DH-EU42");
+        verify(sellClient, never()).bulkUpdatePriceQuantity(anyList());
+        assertThat(results().get("EBAY-DH-EU42")).startsWith(EbayProfitPriceService.RELISTED_PREFIX);
+    }
+
+    @Test
+    void endedSystemListingStillLiveIsNotRevisedByListingId() {
+        when(listingMapper.selectActive()).thenReturn(List.of(listing("SKU-A", "offer-A", "AAA-1", "HK")));
+        EbayListingDO ended = listing("EBAY-OLD-EU42", "offer-old", "DH9761-301", "hk");
+        ended.setListingId("L-OLD");
+        when(listingMapper.selectEnded()).thenReturn(List.of(ended));
+        when(marketingClient.getRunningAdRates()).thenReturn(Map.of());
+        pages(List.of(new EbayTradingApiClient.ActiveSku("EBAY-OLD-EU42", "L-OLD", new BigDecimal("150"), 1,
+                null, "Nike Dunk Low DH9761-301", "HK")));
+
+        service.runSingleRound(7L, 1, new BigDecimal("100"), Map.of(), new AtomicBoolean());
+
+        verify(tradingClient, never()).reviseInventoryStatus(anyList());
+        assertThat(noopResults()).containsEntry("EBAY-OLD-EU42",
+                "跳过-无法识别货号尺码(单品刊登，SKU看不出尺码，价格和库存未改动)");
+    }
+
+    @Test
+    void derivesSizeFromTitleStyleCodeWhenNoMappingKnowsTheStyle() {
+        when(listingMapper.selectActive()).thenReturn(List.of(listing("SKU-A", "offer-A", "AAA-1", "HK")));
+        when(marketingClient.getRunningAdRates()).thenReturn(Map.of());
+        PoisonPriceDO eu44 = poison("1183C102-002", 400);
+        eu44.setEuSize("44");
+        when(poisonClient.batchQueryPrice(anyList())).thenReturn(List.of(eu44));
+        String sku = EbayListingFactory.variantSku("1183C102-002", "EU44", cn.ken.shoes.model.ebay.EbayListingRegion.HK);
+        pages(List.of(new EbayTradingApiClient.ActiveSku(sku, "L-SINGLE", new BigDecimal("202.94"), 1, null,
+                "ASICS Onitsuka Tiger Mexico 66 1183C102-002", "HK")));
+
+        service.runSingleRound(7L, 1, new BigDecimal("100"), Map.of(), new AtomicBoolean());
+
+        verify(tradingClient).reviseInventoryStatus(argThat(list -> list.size() == 1
+                && "L-SINGLE".equals(list.get(0).itemId())));
+        ArgumentCaptor<TaskItemDO> items = ArgumentCaptor.forClass(TaskItemDO.class);
+        verify(taskItemMapper).insert(items.capture());
+        assertThat(items.getValue().getStyleId()).isEqualTo("1183C102-002");
+        assertThat(items.getValue().getEuSize()).isEqualTo("44");
+    }
+
+    @Test
+    void recordsUnrecognizedHkListingsButIgnoresUsListings() {
+        when(listingMapper.selectActive()).thenReturn(List.of(listing("SKU-A", "offer-A", "AAA-1", "HK")));
+        when(marketingClient.getRunningAdRates()).thenReturn(Map.of());
+        String group = EbayListingFactory.inventoryGroupKey("CW2190-002", cn.ken.shoes.model.ebay.EbayListingRegion.HK);
+        pages(List.of(
+                // 系统上架后变成单品的刊登：SKU 是商品组 key，看不出尺码
+                new EbayTradingApiClient.ActiveSku(group, "L-SINGLE", new BigDecimal("833.38"), 2, null,
+                        "Nike Zoom Kobe 6 Protro CW2190-002", "HK"),
+                new EbayTradingApiClient.ActiveSku("ZZPROBE01S9", "L-PROBE", new BigDecimal("10"), 1,
+                        "ZZPROBE01GROUP", "Probe listing", "HK"),
+                new EbayTradingApiClient.ActiveSku("US-SKU", "L-US", new BigDecimal("10"), 1, null,
+                        "Nike Air Max US-1", "US")));
+
+        service.runSingleRound(7L, 1, new BigDecimal("100"), Map.of(), new AtomicBoolean());
+
+        Map<String, String> noops = noopResults();
+        assertThat(noops).containsEntry(group, "跳过-无法识别货号尺码(单品刊登，SKU看不出尺码，价格和库存未改动)");
+        assertThat(noops.get("ZZPROBE01S9")).startsWith("跳过-无法识别货号尺码(系统里没有这个尺码的上架记录");
+        assertThat(noops).doesNotContainKey("US-SKU");
+        verify(tradingClient, never()).reviseInventoryStatus(anyList());
+        verify(taskMapper, atLeastOnce()).updateTaskAttributes(eq(7L), contains("\"unrecognized\":2"));
+    }
+
+    private Map<String, String> noopResults() {
+        ArgumentCaptor<List<TaskItemDO>> batches = ArgumentCaptor.forClass(List.class);
+        verify(taskItemMapper, atLeastOnce()).insertRepricingBatch(batches.capture());
+        Map<String, String> results = new java.util.HashMap<>();
+        batches.getAllValues().forEach(batch -> batch.forEach(i -> results.put(i.getSku(), i.getOperateResult())));
+        return results;
+    }
+
+    @Test
     void revisesBatchesOfTheSameRelistedListingSequentially() {
         List<EbayListingDO> mappings = new ArrayList<>();
         List<EbayTradingApiClient.ActiveSku> live = new ArrayList<>();

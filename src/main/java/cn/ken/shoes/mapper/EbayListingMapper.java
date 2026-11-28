@@ -16,6 +16,9 @@ public interface EbayListingMapper extends BaseMapper<EbayListingDO> {
 
     List<EbayListingDO> selectActive();
 
+    /** 已结束的映射：盈利改价用来认 eBay 后台重新上架出来、系统已无在架记录的刊登。 */
+    List<EbayListingDO> selectEnded();
+
     List<EbayListingDO> selectAll();
 
     List<EbayListingDO> selectBySkus(@Param("skus") java.util.Collection<String> skus);

@@ -130,10 +130,19 @@ public class EbayTradingApiClient {
     private static final int MAX_SELLER_LIST_PAGES = 500;
 
     /** eBay 上一个 SKU 的实时价格与可售数量（可售 = Quantity - QuantitySold）。 */
+    /**
+     * 在架刊登里的一个尺码。parentSku：多尺码刊登自身的 SKU（单品刊登为 null）；
+     * title / country：所在刊登的标题和商品所在地（HK / US），用于认不出映射的刊登。
+     */
     public record ActiveSku(String sku, String listingId, java.math.BigDecimal price, int availableQuantity,
-                            String parentSku) {
+                            String parentSku, String title, String country) {
         public ActiveSku(String sku, String listingId, java.math.BigDecimal price, int availableQuantity) {
-            this(sku, listingId, price, availableQuantity, null);
+            this(sku, listingId, price, availableQuantity, null, null, null);
+        }
+
+        public ActiveSku(String sku, String listingId, java.math.BigDecimal price, int availableQuantity,
+                         String parentSku) {
+            this(sku, listingId, price, availableQuantity, parentSku, null, null);
         }
     }
 
@@ -159,7 +168,7 @@ public class EbayTradingApiClient {
                                      java.util.function.Consumer<ActiveSkuPage> consumer) {
         Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
         StringBuilder selectors = new StringBuilder();
-        for (String selector : List.of("ItemArray.Item.ItemID", "ItemArray.Item.SKU",
+        for (String selector : List.of("ItemArray.Item.ItemID", "ItemArray.Item.SKU", "ItemArray.Item.Title", "ItemArray.Item.Country",
                 "ItemArray.Item.StartPrice", "ItemArray.Item.Quantity",
                 "ItemArray.Item.SellingStatus.QuantitySold",
                 "ItemArray.Item.Variations.Variation.SKU", "ItemArray.Item.Variations.Variation.StartPrice",
@@ -191,15 +200,18 @@ public class EbayTradingApiClient {
             List<ActiveSku> skus = new ArrayList<>();
             for (Element item : items) {
                 String itemId = text(item, "ItemID");
+                String title = text(item, "Title");
+                String country = text(item, "Country");
                 List<Element> variations = children(firstElement(item, "Variations"), "Variation");
                 if (variations.isEmpty()) {
                     addActiveSku(skus, text(item, "SKU"), itemId, text(item, "StartPrice"),
-                            text(item, "Quantity"), text(item, "SellingStatus/QuantitySold"), null);
+                            text(item, "Quantity"), text(item, "SellingStatus/QuantitySold"), null, title, country);
                 }
                 String parentSku = variations.isEmpty() ? null : text(item, "SKU");
                 for (Element variation : variations) {
                     addActiveSku(skus, text(variation, "SKU"), itemId, text(variation, "StartPrice"),
-                            text(variation, "Quantity"), text(variation, "SellingStatus/QuantitySold"), parentSku);
+                            text(variation, "Quantity"), text(variation, "SellingStatus/QuantitySold"), parentSku,
+                            title, country);
                 }
             }
             int totalPages = parseInt(text(root, "PaginationResult/TotalNumberOfPages"));
@@ -214,13 +226,15 @@ public class EbayTradingApiClient {
     }
 
     private static void addActiveSku(List<ActiveSku> result, String sku, String itemId, String price,
-                                     String quantity, String sold, String parentSku) {
+                                     String quantity, String sold, String parentSku, String title,
+                                     String country) {
         if (sku == null || itemId == null || price == null) {
             return;
         }
         try {
             int available = Math.max(0, parseInt(quantity) - parseInt(sold));
-            result.add(new ActiveSku(sku, itemId, new java.math.BigDecimal(price), available, parentSku));
+            result.add(new ActiveSku(sku, itemId, new java.math.BigDecimal(price), available, parentSku, title,
+                    country));
         } catch (NumberFormatException ignored) {
             // 价格异常的 SKU 跳过，不参与改价
         }

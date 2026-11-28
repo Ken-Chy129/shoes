@@ -488,6 +488,7 @@ public class EbayProfitPriceService {
         BigDecimal exchangeRate = exchangeRate();
 
         Map<String, EbayListingDO> bySku = new HashMap<>();
+        Set<String> usSkus = new HashSet<>();
         int skippedUsRegion = 0;
         for (EbayListingDO mapping : listOrEmpty(ebayListingMapper.selectActive())) {
             if (mapping.getSku() == null || mapping.getSku().isBlank()) {
@@ -496,6 +497,7 @@ public class EbayProfitPriceService {
             if (mapping.getRegion() != null
                     && EbayListingRegion.US.getCode().equalsIgnoreCase(mapping.getRegion().trim())) {
                 skippedUsRegion++;
+                usSkus.add(mapping.getSku());
                 continue;
             }
             bySku.putIfAbsent(mapping.getSku(), mapping);
@@ -505,7 +507,21 @@ public class EbayProfitPriceService {
             return;
         }
 
-        RelistedSkuResolver resolver = new RelistedSkuResolver(bySku.values());
+        // 已结束的映射用来认 eBay 后台重新上架、系统已无在架记录的刊登；读失败只是少认一些，不影响本轮。
+        List<EbayListingDO> ended;
+        try {
+            ended = listOrEmpty(ebayListingMapper.selectEnded());
+        } catch (RuntimeException e) {
+            log.warn("eBay盈利改价读取已结束映射失败，本轮只按在架映射识别, taskId={}", taskId, e);
+            ended = List.of();
+        }
+        for (EbayListingDO mapping : ended) {
+            if (mapping.getSku() != null && mapping.getRegion() != null
+                    && EbayListingRegion.US.getCode().equalsIgnoreCase(mapping.getRegion().trim())) {
+                usSkus.add(mapping.getSku());
+            }
+        }
+        RelistedSkuResolver resolver = new RelistedSkuResolver(bySku.values(), ended, usSkus);
 
         Map<String, BigDecimal> adRates = marketingClient.getRunningAdRates();
         ensureNotCancelled(cancelled);
@@ -654,8 +670,12 @@ public class EbayProfitPriceService {
                              List<TaskItemDO> noops) {
         for (EbayTradingApiClient.ActiveSku current : page.skus()) {
             EbayListingDO mapping = mappingOf(current, bySku, resolver);
-            // 不在港区映射里、也推不出货号尺码的（美区或非本系统上架）不处理。
+            // 不在港区映射里、也推不出货号尺码的不处理：美区的直接略过；港区的写一条跳过明细，方便核对覆盖面。
             if (mapping == null) {
+                if (!resolver.isUs(current) && processed.add(current.listingId() + "|" + current.sku())) {
+                    counters.unrecognized++;
+                    noops.add(unrecognizedItem(taskId, round, current));
+                }
                 continue;
             }
             // eBay 后台「重新上架」出来的 listing 复用了系统 SKU，但 listing 号和映射里的不同，
@@ -880,7 +900,20 @@ public class EbayProfitPriceService {
     private static EbayListingDO mappingOf(EbayTradingApiClient.ActiveSku current, Map<String, EbayListingDO> bySku,
                                            RelistedSkuResolver resolver) {
         EbayListingDO mapping = bySku.get(current.sku());
-        return mapping != null ? mapping : resolver.resolve(current.parentSku(), current.sku());
+        return mapping != null ? mapping : resolver.resolve(current);
+    }
+
+    /** 认不出货号/尺码的港区刊登尺码：价格、库存都不动，只留一条明细。 */
+    private static TaskItemDO unrecognizedItem(Long taskId, int round, EbayTradingApiClient.ActiveSku current) {
+        EbayListingDO placeholder = new EbayListingDO();
+        placeholder.setSku(current.sku());
+        placeholder.setTitle(current.title());
+        placeholder.setStyleId(EbayListingManageService.styleFromTitle(current.title()));
+        String reason = current.parentSku() == null
+                ? "单品刊登，SKU看不出尺码"
+                : "系统里没有这个尺码的上架记录，SKU也反推不出货号尺码";
+        return buildItem(taskId, round, placeholder, current, null, null, null, null,
+                current.availableQuantity(), "跳过-无法识别货号尺码(" + reason + "，价格和库存未改动)");
     }
 
     /** 映射里记着系统 listing 号、而 eBay 上这条 SKU 挂在另一个 listing 上：是后台重新上架出来的副本。 */
@@ -1214,6 +1247,7 @@ public class EbayProfitPriceService {
                     .fluentPut("adListings", c.adListings)
                     .fluentPut("held", c.held)
                     .fluentPut("leadSkus", c.lead)
+                    .fluentPut("unrecognized", c.unrecognized)
                     .fluentPut("agListings", c.agListings)
                     .fluentPut("pages", c.pages)
                     .fluentPut("totalPages", c.totalPages)
@@ -1779,6 +1813,8 @@ public class EbayProfitPriceService {
         int held;
         /** 低价引流 SKU 数。 */
         int lead;
+        /** 港区刊登里认不出货号/尺码、跳过的尺码数。 */
+        int unrecognized;
         /** 本轮查到的 AG 链接数。 */
         int agListings;
         String agError;
