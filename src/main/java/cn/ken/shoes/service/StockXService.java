@@ -9,6 +9,7 @@ import cn.ken.shoes.common.PoisonPriceMode;
 import cn.ken.shoes.common.PriceDownType;
 import cn.ken.shoes.config.StockXConfig;
 import cn.ken.shoes.config.TaskSwitch;
+import cn.ken.shoes.exception.PoisonPriceUnavailableException;
 import cn.ken.shoes.exception.StockXRateLimitException;
 import cn.ken.shoes.exception.TaskCancelledException;
 import cn.ken.shoes.model.stockx.StockXAccount;
@@ -1399,7 +1400,14 @@ public class StockXService {
                         }
 
                         // 得物价格
-                        Integer poisonPrice = priceManager.getPoisonPrice(modelNo, euSize);
+                        Integer poisonPrice;
+                        try {
+                            poisonPrice = priceManager.getPoisonPriceOrThrow(modelNo, euSize);
+                        } catch (PoisonPriceUnavailableException e) {
+                            taskItemDO.setOperateResult("跳过-得物查价失败");
+                            taskItemMapper.insert(taskItemDO);
+                            continue;
+                        }
                         if (poisonPrice == null) {
                             taskItemDO.setOperateResult("跳过-得物无价");
                             taskItemMapper.insert(taskItemDO);
@@ -2054,7 +2062,18 @@ public class StockXService {
             case POISON -> PoisonPriceMode.NORMAL;
             case POISON_35 -> PoisonPriceMode.THREE_FIVE;
         };
-        Integer poisonPrice = priceManager.getPoisonPrice(styleId, euSize, priceMode);
+        Integer poisonPrice;
+        try {
+            poisonPrice = priceManager.getPoisonPriceOrThrow(styleId, euSize, priceMode);
+        } catch (PoisonPriceUnavailableException e) {
+            // 查价失败（限流/鉴权等）不等于得物无价：保持原价不下架，下一轮再比价。
+            for (JSONObject listing : listings) {
+                Long taskItemId = insertTaskItemForAccount(
+                        taskId, accountId, inventoryType, fetchMode, listing);
+                updateTaskItemResult(taskItemId, "跳过-得物查价失败");
+            }
+            return listings.size();
+        }
         if (poisonPrice == null) {
             for (JSONObject listing : listings) {
                 Long taskItemId = insertTaskItemForAccount(

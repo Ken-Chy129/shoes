@@ -10,6 +10,8 @@ public class LimiterHelper {
     private static final RateLimiter KC_ITEM_LIMITER = RateLimiter.create(10);
     private static final RateLimiter POISON_ITEM_LIMITER = RateLimiter.create(10);
     private static final RateLimiter POISON_PRICE_LIMITER = RateLimiter.create(3);
+    /** partner 得物查价代理整体限流明显低于官方 3 QPS，429 时由 PoisonClient 再全局退避。 */
+    private static final RateLimiter POISON_PARTNER_PRICE_LIMITER = RateLimiter.create(1);
     private static final RateLimiter DUNK_PRICE_LIMITER = RateLimiter.create(1);
     private static final RateLimiter DUNK_SALES_LIMITER = RateLimiter.create(10);
 
@@ -28,6 +30,10 @@ public class LimiterHelper {
 
     public static void limitPoisonPrice() {
         POISON_PRICE_LIMITER.acquire();
+    }
+
+    public static void limitPoisonPartnerPrice() {
+        POISON_PARTNER_PRICE_LIMITER.acquire();
     }
 
     public static void limitStockxGraphql(String accountName) {

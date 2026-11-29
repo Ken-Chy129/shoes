@@ -109,9 +109,23 @@ public class PoisonClient {
         popRefreshTokenExpiresAt = parseLong(properties.getProperty("refresh.token.expires.at"), 0L);
     }
 
+    /**
+     * 兼容旧调用方：技术失败时返回空集合。eBay 等调用方已把“非空请求得到空集合”当作查价异常跳过；
+     * 需要区分“确认无价”和“查询失败”的调用方请使用 {@link #tryBatchQueryPrice(List)}。
+     */
     public List<PoisonPriceDO> batchQueryPrice(List<String> modelNos) {
+        return tryBatchQueryPrice(modelNos).orElse(Collections.emptyList());
+    }
+
+    /**
+     * 批量查询得物价格。
+     *
+     * @return 有值表示接口给出了可信结果（空集合即确认无价）；empty 表示所有价格源都技术失败
+     * （限流、鉴权过期、网络错误等），调用方不能据此判定无价、缓存无价或下架。
+     */
+    public Optional<List<PoisonPriceDO>> tryBatchQueryPrice(List<String> modelNos) {
         if (CollectionUtils.isEmpty(modelNos)) {
-            return Collections.emptyList();
+            return Optional.of(Collections.emptyList());
         }
 
         /*
@@ -120,16 +134,15 @@ public class PoisonClient {
          *
          * 切换顺序：
          * 1. use.pop.api=true：优先 POP；POP 技术失败时继续执行下面的现有链路。
-         * 2. partner batchprice：当前生产主链路。
+         * 2. partner batchprice：当前生产主链路（429 时按 Retry-After 全局退避重试）。
          * 3. legacy distopen：partner 请求失败时的最后回退。
          *
-         * POP 返回 code=200 但没有价格属于“确认无价”，会直接返回空集合；只有请求失败、
-         * 鉴权/签名失败或响应结构不合法才返回 Optional.empty() 并触发回退。
+         * 任一链路 code=200 但没有价格属于“确认无价”；只有全部链路技术失败才返回 empty。
          */
         if (Boolean.TRUE.equals(PoisonSwitch.USE_POP_API)) {
             Optional<List<PoisonPriceDO>> popPrices = batchQueryPriceByPopApi(modelNos);
             if (popPrices.isPresent()) {
-                return popPrices.get();
+                return popPrices;
             }
             log.warn("POP batch price unavailable, falling back to current price source, modelCount:{}",
                     modelNos.size());
@@ -137,20 +150,31 @@ public class PoisonClient {
 
         Optional<List<PoisonPriceDO>> partnerPrices = batchQueryPriceByPartnerApi(modelNos);
         if (partnerPrices.isPresent()) {
-            return partnerPrices.get();
+            return partnerPrices;
         }
-        return batchQueryPriceByLegacyDistApi(modelNos);
+        Optional<List<PoisonPriceDO>> legacyPrices = tryBatchQueryPriceByLegacyDistApi(modelNos);
+        if (legacyPrices.isEmpty()) {
+            log.error("得物查价全部价格源失败，本次结果按查询失败处理（不判无价）, modelCount:{}, sample:{}",
+                    modelNos.size(), modelNos.subList(0, Math.min(5, modelNos.size())));
+        }
+        return legacyPrices;
     }
 
     public List<PoisonPriceDO> queryPriceByModelNo(String modelNo) {
+        return tryQueryPriceByModelNo(modelNo).orElse(Collections.emptyList());
+    }
+
+    /** @return empty 表示查询失败（不是无价）；空集合表示确认无价或已在无价名单中。 */
+    public Optional<List<PoisonPriceDO>> tryQueryPriceByModelNo(String modelNo) {
         if (modelNo == null) {
-            return Collections.emptyList();
+            return Optional.of(Collections.emptyList());
         }
         if (ShoesContext.isNoPrice(modelNo)) {
-            return Collections.emptyList();
+            return Optional.of(Collections.emptyList());
         }
-        List<PoisonPriceDO> result = batchQueryPrice(List.of(modelNo));
-        if (result.isEmpty()) {
+        Optional<List<PoisonPriceDO>> result = tryBatchQueryPrice(List.of(modelNo));
+        // 只有接口确认无价才进入无价名单；查询失败不能让货号一直被当成无价。
+        if (result.isPresent() && result.get().isEmpty()) {
             ShoesContext.addNoPrice(modelNo);
         }
         return result;
@@ -163,28 +187,106 @@ public class PoisonClient {
         }
         List<PoisonPriceDO> allPrices = new ArrayList<>();
         for (List<String> batch : com.google.common.collect.Lists.partition(modelNos, 200)) {
-            LimiterHelper.limitPoisonPrice();
-            JSONObject params = new JSONObject();
-            params.put("artno_list", batch);
-            Headers headers = Headers.of(
-                    "Authorization", "Bearer " + partnerBatchPriceToken,
-                    "Content-Type", "application/json"
-            );
-            try {
-                String response = HttpUtil.doPost(partnerBatchPriceUrl, params.toJSONString(), headers, false);
-                Optional<List<PoisonPriceDO>> parsed = parsePartnerBatchPriceResponse(response);
-                if (parsed.isEmpty()) {
-                    log.warn("partner batch price unavailable, falling back, modelNos:{}", batch);
-                    return Optional.empty();
-                }
-                allPrices.addAll(parsed.get());
-            } catch (RuntimeException e) {
-                log.warn("partner batch price request failed, falling back, modelNos:{}, error:{}",
-                        batch, e.getMessage());
+            Optional<List<PoisonPriceDO>> parsed = queryPartnerBatchWithBackoff(batch);
+            if (parsed.isEmpty()) {
                 return Optional.empty();
             }
+            allPrices.addAll(parsed.get());
         }
         return Optional.of(allPrices);
+    }
+
+    /** partner 代理限流后最多重试次数（不含首次请求）。 */
+    static final int PARTNER_RATE_LIMIT_MAX_RETRIES = 4;
+    private static final long PARTNER_DEFAULT_RETRY_AFTER_MS = 2_000L;
+    private static final long PARTNER_MAX_BACKOFF_MS = 30_000L;
+
+    private Optional<List<PoisonPriceDO>> queryPartnerBatchWithBackoff(List<String> batch) {
+        JSONObject params = new JSONObject();
+        params.put("artno_list", batch);
+        Headers headers = Headers.of(
+                "Authorization", "Bearer " + partnerBatchPriceToken,
+                "Content-Type", "application/json"
+        );
+        for (int attempt = 0; attempt <= PARTNER_RATE_LIMIT_MAX_RETRIES; attempt++) {
+            PartnerRateLimitGate.awaitPermit();
+            String response;
+            try {
+                response = HttpUtil.doPost(partnerBatchPriceUrl, params.toJSONString(), headers, false);
+            } catch (RuntimeException e) {
+                log.warn("partner batch price request failed, falling back, modelCount:{}, error:{}",
+                        batch.size(), e.getMessage());
+                return Optional.empty();
+            }
+            if (isPartnerRateLimited(response)) {
+                long backoffMs = Math.min(PARTNER_MAX_BACKOFF_MS,
+                        PARTNER_DEFAULT_RETRY_AFTER_MS * (1L << attempt));
+                PartnerRateLimitGate.pauseFor(backoffMs);
+                log.warn("partner batch price 限流(429), 全局暂停{}ms后重试, attempt:{}/{}, modelCount:{}",
+                        backoffMs, attempt + 1, PARTNER_RATE_LIMIT_MAX_RETRIES + 1, batch.size());
+                continue;
+            }
+            Optional<List<PoisonPriceDO>> parsed = parsePartnerBatchPriceResponse(response);
+            if (parsed.isEmpty()) {
+                log.warn("partner batch price unavailable, falling back, modelCount:{}, response:{}",
+                        batch.size(), response == null ? null
+                                : response.substring(0, Math.min(200, response.length())));
+            }
+            return parsed;
+        }
+        log.warn("partner batch price 限流重试耗尽, falling back, modelCount:{}", batch.size());
+        return Optional.empty();
+    }
+
+    static boolean isPartnerRateLimited(String response) {
+        if (response == null || response.isBlank()) {
+            return false;
+        }
+        try {
+            JSONObject root = JSON.parseObject(response);
+            return root != null && (Objects.equals(root.getInteger("httpStatusCode"), 429)
+                    || Objects.equals(root.getInteger("transportHttpStatus"), 429)
+                    || "rate_limit_exceeded".equals(root.getString("error")));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * partner 代理按调用方整体限流：任一线程收到 429 后，所有查价线程共同暂停，避免多个任务并发
+     * 继续撞限流。稳态速率由 {@link LimiterHelper#limitPoisonPartnerPrice()} 控制。
+     */
+    static final class PartnerRateLimitGate {
+        private static volatile long pausedUntilMs;
+
+        private PartnerRateLimitGate() {
+        }
+
+        static void pauseFor(long millis) {
+            long until = System.currentTimeMillis() + millis;
+            synchronized (PartnerRateLimitGate.class) {
+                if (until > pausedUntilMs) {
+                    pausedUntilMs = until;
+                }
+            }
+        }
+
+        static void awaitPermit() {
+            long waitMs;
+            while ((waitMs = pausedUntilMs - System.currentTimeMillis()) > 0) {
+                try {
+                    Thread.sleep(Math.min(waitMs, 1_000L));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("得物查价等待限流冷却时被中断", e);
+                }
+            }
+            LimiterHelper.limitPoisonPartnerPrice();
+        }
+
+        static void resetForTest() {
+            pausedUntilMs = 0L;
+        }
     }
 
     static Optional<List<PoisonPriceDO>> parsePartnerBatchPriceResponse(String response) {
@@ -621,31 +723,36 @@ public class PoisonClient {
         if (ShoesContext.isNoPrice(modelNo)) {
             return Collections.emptyList();
         }
-        List<PoisonPriceDO> result = batchQueryPriceByDistApi(List.of(modelNo));
-        if (result.isEmpty()) {
+        Optional<List<PoisonPriceDO>> result = tryBatchQueryPriceByDistApi(List.of(modelNo));
+        if (result.isPresent() && result.get().isEmpty()) {
             ShoesContext.addNoPrice(modelNo);
         }
-        return result;
+        return result.orElse(Collections.emptyList());
     }
 
     public List<PoisonPriceDO> batchQueryPriceByDistApi(List<String> modelNos) {
+        return tryBatchQueryPriceByDistApi(modelNos).orElse(Collections.emptyList());
+    }
+
+    private Optional<List<PoisonPriceDO>> tryBatchQueryPriceByDistApi(List<String> modelNos) {
         if (CollectionUtils.isEmpty(modelNos)) {
-            return Collections.emptyList();
+            return Optional.of(Collections.emptyList());
         }
         if (Boolean.TRUE.equals(PoisonSwitch.USE_POP_API)) {
             Optional<List<PoisonPriceDO>> popPrices = batchQueryPriceByPopApi(modelNos);
             if (popPrices.isPresent()) {
-                return popPrices.get();
+                return popPrices;
             }
         }
-        return batchQueryPriceByLegacyDistApi(modelNos);
+        return tryBatchQueryPriceByLegacyDistApi(modelNos);
     }
 
     /**
      * 旧 distopen 接口仅作为最后回退保留。不要在这里重新判断 USE_POP_API，避免 POP 失败后
      * 被重复调用；主链路和 public 兼容方法会在进入本方法前完成一次 POP 尝试。
+     * 任一批次技术失败（无响应、code!=200、解析失败）都放弃整次结果，避免把部分结果当成其余货号无价。
      */
-    private List<PoisonPriceDO> batchQueryPriceByLegacyDistApi(List<String> modelNos) {
+    private Optional<List<PoisonPriceDO>> tryBatchQueryPriceByLegacyDistApi(List<String> modelNos) {
         List<PoisonPriceDO> allPrices = new ArrayList<>();
         List<List<String>> batches = com.google.common.collect.Lists.partition(modelNos, 200);
         for (List<String> batch : batches) {
@@ -656,55 +763,63 @@ public class PoisonClient {
             params.put("querySku", true);
             String result = HttpUtil.doPost(DIST_API_URL, params.toJSONString(),
                     Headers.of("access-token", distToken, "Content-Type", "application/json"));
-            if (result == null) {
-                log.error("batchQueryPriceByDistApi error, no result, modelNos:{}", batch);
-                continue;
+            Optional<List<PoisonPriceDO>> parsed = parseLegacyDistResponse(result, batch.size());
+            if (parsed.isEmpty()) {
+                return Optional.empty();
             }
-            try {
-                JSONObject json = JSON.parseObject(result);
-                Integer code = json.getInteger("code");
-                if (code == null || code != 200) {
-                    log.error("batchQueryPriceByDistApi error, code:{}, msg:{}", code, json.getString("msg"));
+            allPrices.addAll(parsed.get());
+        }
+        return Optional.of(allPrices);
+    }
+
+    static Optional<List<PoisonPriceDO>> parseLegacyDistResponse(String result, int batchSize) {
+        if (result == null) {
+            log.error("batchQueryPriceByDistApi error, no result, modelCount:{}", batchSize);
+            return Optional.empty();
+        }
+        try {
+            JSONObject json = JSON.parseObject(result);
+            Integer code = json.getInteger("code");
+            if (code == null || code != 200) {
+                log.error("batchQueryPriceByDistApi error, code:{}, msg:{}", code, json.getString("msg"));
+                return Optional.empty();
+            }
+            List<PoisonPriceDO> prices = new ArrayList<>();
+            JSONObject data = json.getJSONObject("data");
+            JSONArray spuList = data == null ? null : data.getJSONArray("spuList");
+            if (spuList == null || spuList.isEmpty()) {
+                return Optional.of(prices);
+            }
+            for (int i = 0; i < spuList.size(); i++) {
+                JSONObject spu = spuList.getJSONObject(i);
+                String articleNumber = spu.getString("dwDesignerId");
+                JSONArray skuList = spu.getJSONArray("skuList");
+                if (skuList == null) {
                     continue;
                 }
-                JSONObject data = json.getJSONObject("data");
-                if (data == null) {
-                    continue;
-                }
-                JSONArray spuList = data.getJSONArray("spuList");
-                if (spuList == null || spuList.isEmpty()) {
-                    continue;
-                }
-                for (int i = 0; i < spuList.size(); i++) {
-                    JSONObject spu = spuList.getJSONObject(i);
-                    String articleNumber = spu.getString("dwDesignerId");
-                    JSONArray skuList = spu.getJSONArray("skuList");
-                    if (skuList == null) {
+                for (int j = 0; j < skuList.size(); j++) {
+                    JSONObject sku = skuList.getJSONObject(j);
+                    Long minBidPrice = sku.getLong("minBidPrice");
+                    if (minBidPrice == null || minBidPrice <= 0 || minBidPrice > PoisonSwitch.MAX_PRICE * 100L) {
                         continue;
                     }
-                    for (int j = 0; j < skuList.size(); j++) {
-                        JSONObject sku = skuList.getJSONObject(j);
-                        Long minBidPrice = sku.getLong("minBidPrice");
-                        if (minBidPrice == null || minBidPrice <= 0 || minBidPrice > PoisonSwitch.MAX_PRICE * 100L) {
-                            continue;
-                        }
-                        String euSize = ShoesUtil.normalizeUnicodeFraction(extractDistApiSize(sku));
-                        if (euSize == null) {
-                            continue;
-                        }
-                        PoisonPriceDO priceDO = new PoisonPriceDO();
-                        priceDO.setModelNo(articleNumber);
-                        priceDO.setEuSize(euSize);
-                        priceDO.setPrice((int) (minBidPrice / 100));
-                        priceDO.setUpdateTime(new Date());
-                        allPrices.add(priceDO);
+                    String euSize = ShoesUtil.normalizeUnicodeFraction(extractDistApiSize(sku));
+                    if (euSize == null) {
+                        continue;
                     }
+                    PoisonPriceDO priceDO = new PoisonPriceDO();
+                    priceDO.setModelNo(articleNumber);
+                    priceDO.setEuSize(euSize);
+                    priceDO.setPrice((int) (minBidPrice / 100));
+                    priceDO.setUpdateTime(new Date());
+                    prices.add(priceDO);
                 }
-            } catch (Exception e) {
-                log.error("batchQueryPriceByDistApi parse error, msg:{}", e.getMessage());
             }
+            return Optional.of(prices);
+        } catch (Exception e) {
+            log.error("batchQueryPriceByDistApi parse error, msg:{}", e.getMessage());
+            return Optional.empty();
         }
-        return allPrices;
     }
 
     private static String extractDistApiSize(JSONObject sku) {

@@ -61,4 +61,23 @@ class PoisonClientPartnerBatchPriceTest {
         assertThat(parsed).isPresent();
         assertThat(parsed.orElseThrow()).isEmpty();
     }
+
+    @Test
+    void detectsPartnerRateLimitResponses() {
+        assertThat(PoisonClient.isPartnerRateLimited(
+                "{\"error\":\"rate_limit_exceeded\",\"httpStatusCode\":429,\"transportHttpStatus\":429}"))
+                .isTrue();
+        assertThat(PoisonClient.isPartnerRateLimited("{\"error\":\"rate_limit_exceeded\"}")).isTrue();
+        assertThat(PoisonClient.isPartnerRateLimited("{\"code\":200,\"sku_list\":[]}")).isFalse();
+        assertThat(PoisonClient.isPartnerRateLimited(null)).isFalse();
+    }
+
+    @Test
+    void legacyDistTokenExpiredIsTechnicalFailure() {
+        assertThat(PoisonClient.parseLegacyDistResponse(
+                "{\"code\":30400002,\"msg\":\"access token expired\"}", 1)).isEmpty();
+        assertThat(PoisonClient.parseLegacyDistResponse(null, 1)).isEmpty();
+        assertThat(PoisonClient.parseLegacyDistResponse(
+                "{\"code\":200,\"data\":{\"spuList\":[]}}", 1)).contains(List.of());
+    }
 }

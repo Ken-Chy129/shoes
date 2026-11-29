@@ -3,6 +3,7 @@ package cn.ken.shoes.manager;
 import cn.ken.shoes.ShoesContext;
 import cn.ken.shoes.common.PoisonPriceMode;
 import cn.ken.shoes.client.PoisonClient;
+import cn.ken.shoes.exception.PoisonPriceUnavailableException;
 import cn.ken.shoes.mapper.PoisonPriceMapper;
 import cn.ken.shoes.model.entity.PoisonPriceDO;
 import cn.ken.shoes.util.ShoesUtil;
@@ -12,6 +13,8 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
+import com.google.common.util.concurrent.ExecutionError;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import jakarta.annotation.Resource;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
@@ -45,58 +48,45 @@ public class PriceManager {
                     }
                 }); // 加载逻辑
 
+    /**
+     * 加载单个货号价格。查询失败时抛出 {@link PoisonPriceUnavailableException}，Guava 不会缓存异常，
+     * 下次访问会重新查询；只有接口确认无价才缓存空 Map。
+     */
     @NonNull
     public Map<String, PoisonPriceDO> loadPrice(String modelNo) {
         // 处理形如 xxx/xxxx 的货号，先查前面的，查不到再查后面的
         if (modelNo.contains("/")) {
             String[] parts = modelNo.split("/", 2);
-            String firstPart = parts[0].trim();
-            String secondPart = parts[1].trim();
-
-            // 先查前半部分
-            List<PoisonPriceDO> poisonPriceDOList = poisonClient.queryPriceByModelNo(firstPart);
-            if (poisonPriceDOList != null && !poisonPriceDOList.isEmpty()) {
-                return poisonPriceDOList.stream()
-                        .collect(Collectors.toMap(
-                                PoisonPriceDO::getEuSize,
-                                Function.identity(),
-                                (existing, replacement) -> existing
-                        ));
+            List<PoisonPriceDO> poisonPriceDOList = queryOrThrow(parts[0].trim());
+            if (poisonPriceDOList.isEmpty()) {
+                poisonPriceDOList = queryOrThrow(parts[1].trim());
             }
-
-            // 前半部分查不到，再查后半部分
-            poisonPriceDOList = poisonClient.queryPriceByModelNo(secondPart);
-            if (poisonPriceDOList != null && !poisonPriceDOList.isEmpty()) {
-                return poisonPriceDOList.stream()
-                        .collect(Collectors.toMap(
-                                PoisonPriceDO::getEuSize,
-                                Function.identity(),
-                                (existing, replacement) -> existing
-                        ));
-            }
-            return Map.of();
+            return toSizeMap(poisonPriceDOList);
         }
 
         // 普通货号，直接查询
-        List<PoisonPriceDO> poisonPriceDOList = poisonClient.queryPriceByModelNo(modelNo);
-        if ((poisonPriceDOList == null || poisonPriceDOList.isEmpty())) {
+        List<PoisonPriceDO> poisonPriceDOList = queryOrThrow(modelNo);
+        if (poisonPriceDOList.isEmpty()) {
             // Salomon特殊处理：StockX货号L47XXXX00，得物可能是47XXXX
             String altModelNo = toSalomonPoisonModelNo(modelNo);
             if (altModelNo != null) {
-                poisonPriceDOList = poisonClient.queryPriceByModelNo(altModelNo);
+                poisonPriceDOList = queryOrThrow(altModelNo);
             }
         }
-        if (poisonPriceDOList == null || poisonPriceDOList.isEmpty()) {
+        return toSizeMap(poisonPriceDOList);
+    }
+
+    private List<PoisonPriceDO> queryOrThrow(String modelNo) {
+        return poisonClient.tryQueryPriceByModelNo(modelNo)
+                .orElseThrow(() -> new PoisonPriceUnavailableException(modelNo));
+    }
+
+    private static Map<String, PoisonPriceDO> toSizeMap(List<PoisonPriceDO> prices) {
+        if (prices == null || prices.isEmpty()) {
             return Map.of();
         }
-        return poisonPriceDOList.stream()
-                .collect(
-                        Collectors.toMap(
-                                PoisonPriceDO::getEuSize,
-                                Function.identity(),
-                                (existing, replacement) -> existing
-                        )
-                );
+        return prices.stream().collect(Collectors.toMap(
+                PoisonPriceDO::getEuSize, Function.identity(), (existing, replacement) -> existing));
     }
 
     /**
@@ -110,22 +100,53 @@ public class PriceManager {
         return null;
     }
 
+    /**
+     * 查询得物价，查询失败与无价都返回 null。只用于展示/非破坏性场景；
+     * 会据“无价”下架、清库存的场景必须用 {@link #getPoisonPriceOrThrow}。
+     */
     public Integer getPoisonPrice(String modelNo, String euSize) {
         return getPoisonPrice(modelNo, euSize, PoisonPriceMode.AUTO);
     }
 
     public Integer getPoisonPrice(String modelNo, String euSize, PoisonPriceMode mode) {
+        try {
+            return getPoisonPriceOrThrow(modelNo, euSize, mode);
+        } catch (PoisonPriceUnavailableException e) {
+            return null;
+        }
+    }
+
+    public Integer getPoisonPriceOrThrow(String modelNo, String euSize) {
+        return getPoisonPriceOrThrow(modelNo, euSize, PoisonPriceMode.AUTO);
+    }
+
+    /**
+     * @return 得物价；null 表示接口确认该货号尺码无价
+     * @throws PoisonPriceUnavailableException 查价技术失败，调用方不能当作无价处理
+     */
+    public Integer getPoisonPriceOrThrow(String modelNo, String euSize, PoisonPriceMode mode) {
         if (modelNo == null || euSize == null) {
             return null;
         }
         if (modelNo.contains("/")) {
             String[] parts = modelNo.split("\\s*/\\s*");
             Integer bestPrice = null;
+            PoisonPriceUnavailableException failure = null;
             for (String part : parts) {
-                Integer price = getSinglePoisonPrice(part, euSize, mode);
+                Integer price;
+                try {
+                    price = getSinglePoisonPrice(part, euSize, mode);
+                } catch (PoisonPriceUnavailableException e) {
+                    failure = e;
+                    continue;
+                }
                 if (price != null && (bestPrice == null || price < bestPrice)) {
                     bestPrice = price;
                 }
+            }
+            // 有一个子货号查到价格即可用；全部无价但有子货号查询失败时不能判无价。
+            if (bestPrice == null && failure != null) {
+                throw failure;
             }
             return bestPrice;
         }
@@ -133,35 +154,41 @@ public class PriceManager {
     }
 
     private Integer getSinglePoisonPrice(String modelNo, String euSize, PoisonPriceMode mode) {
-        try {
-            String normalizedEuSize = ShoesUtil.normalizeUnicodeFraction(euSize);
-            Integer specialPrice = ShoesContext.getSpecialPrice(modelNo, euSize);
-            if (specialPrice == null && !Objects.equals(euSize, normalizedEuSize)) {
-                specialPrice = ShoesContext.getSpecialPrice(modelNo, normalizedEuSize);
-            }
-            if (specialPrice != null) {
-                return specialPrice;
-            }
-            Map<String, PoisonPriceDO> sizePriceMap = CACHE.get(modelNo);
-            PoisonPriceDO normalPrice = sizePriceMap.get(normalizedEuSize);
-            if (normalPrice == null && !Objects.equals(euSize, normalizedEuSize)) {
-                normalPrice = sizePriceMap.get(euSize);
-            }
-            if (normalPrice == null) {
-                return null;
-            }
-            boolean useThreeFive = mode == PoisonPriceMode.THREE_FIVE
-                    || (mode == PoisonPriceMode.AUTO
-                    && (ShoesUtil.isThreeFiveModel(modelNo, euSize)
-                    || ShoesUtil.isThreeFiveModel(modelNo, normalizedEuSize)));
-            if (useThreeFive) {
-                return ShoesUtil.getThreeFivePrice(normalPrice.getPrice());
-            } else {
-                return normalPrice.getPrice();
-            }
-        } catch (ExecutionException e) {
-            log.info("getSinglePoisonPrice error", e);
+        String normalizedEuSize = ShoesUtil.normalizeUnicodeFraction(euSize);
+        Integer specialPrice = ShoesContext.getSpecialPrice(modelNo, euSize);
+        if (specialPrice == null && !Objects.equals(euSize, normalizedEuSize)) {
+            specialPrice = ShoesContext.getSpecialPrice(modelNo, normalizedEuSize);
+        }
+        if (specialPrice != null) {
+            return specialPrice;
+        }
+        Map<String, PoisonPriceDO> sizePriceMap = getCachedOrLoad(modelNo);
+        PoisonPriceDO normalPrice = sizePriceMap.get(normalizedEuSize);
+        if (normalPrice == null && !Objects.equals(euSize, normalizedEuSize)) {
+            normalPrice = sizePriceMap.get(euSize);
+        }
+        if (normalPrice == null) {
             return null;
+        }
+        boolean useThreeFive = mode == PoisonPriceMode.THREE_FIVE
+                || (mode == PoisonPriceMode.AUTO
+                && (ShoesUtil.isThreeFiveModel(modelNo, euSize)
+                || ShoesUtil.isThreeFiveModel(modelNo, normalizedEuSize)));
+        if (useThreeFive) {
+            return ShoesUtil.getThreeFivePrice(normalPrice.getPrice());
+        }
+        return normalPrice.getPrice();
+    }
+
+    private Map<String, PoisonPriceDO> getCachedOrLoad(String modelNo) {
+        try {
+            return CACHE.get(modelNo);
+        } catch (ExecutionException | UncheckedExecutionException | ExecutionError e) {
+            if (e.getCause() instanceof PoisonPriceUnavailableException unavailable) {
+                throw unavailable;
+            }
+            log.warn("load poison price error, modelNo:{}, error:{}", modelNo, e.getMessage());
+            throw new PoisonPriceUnavailableException(modelNo);
         }
     }
 
@@ -228,8 +255,13 @@ public class PriceManager {
             return;
         }
 
-        // 批量查询所有子货号
-        List<PoisonPriceDO> poisonPriceDOList = batchQueryPrices(new ArrayList<>(allModelNos));
+        // 批量查询所有子货号；查询失败时不写缓存（尤其不能写空 Map），后续按单货号懒加载再试。
+        Optional<List<PoisonPriceDO>> queried = poisonClient.tryBatchQueryPrice(new ArrayList<>(allModelNos));
+        if (queried.isEmpty()) {
+            log.warn("batchLoadPrices 得物查价失败，未写入缓存, count:{}", allModelNos.size());
+            return;
+        }
+        List<PoisonPriceDO> poisonPriceDOList = queried.get();
 
         // 按货号分组并缓存
         Map<String, Map<String, PoisonPriceDO>> modelNoPriceMap = poisonPriceDOList.stream()
@@ -269,27 +301,11 @@ public class PriceManager {
         batchLoadPrices(modelNos);
     }
 
-    /**
-     * 批量查询价格，每200个一批
-     */
-    private List<PoisonPriceDO> batchQueryPrices(List<String> modelNoList) {
-        List<PoisonPriceDO> result = new ArrayList<>();
-        int batchSize = 200;
-        for (int i = 0; i < modelNoList.size(); i += batchSize) {
-            List<String> batch = modelNoList.subList(i, Math.min(i + batchSize, modelNoList.size()));
-            List<PoisonPriceDO> batchResult = poisonClient.batchQueryPrice(batch);
-            if (batchResult != null) {
-                result.addAll(batchResult);
-            }
-        }
-        return result;
-    }
-
     public List<PoisonPriceDO> queryPriceForExternal(String modelNo) {
         try {
-            Map<String, PoisonPriceDO> sizePriceMap = CACHE.get(modelNo);
+            Map<String, PoisonPriceDO> sizePriceMap = getCachedOrLoad(modelNo);
             return new ArrayList<>(sizePriceMap.values());
-        } catch (ExecutionException e) {
+        } catch (PoisonPriceUnavailableException e) {
             log.error("queryPriceForExternal error, modelNo:{}", modelNo, e);
             return Collections.emptyList();
         }

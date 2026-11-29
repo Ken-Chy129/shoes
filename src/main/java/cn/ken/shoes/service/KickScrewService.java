@@ -6,6 +6,7 @@ import cn.ken.shoes.common.SizeEnum;
 import cn.ken.shoes.config.ItemQueryConfig;
 import cn.ken.shoes.config.PoisonSwitch;
 import cn.ken.shoes.config.TaskSwitch;
+import cn.ken.shoes.exception.PoisonPriceUnavailableException;
 import cn.ken.shoes.manager.PriceManager;
 import cn.ken.shoes.mapper.*;
 import cn.ken.shoes.model.entity.*;
@@ -537,6 +538,7 @@ public class KickScrewService {
 
             List<KickScrewPriceDO> toDelete = new ArrayList<>();
             List<Long> noNeedDeleteIds = new ArrayList<>();
+            List<Long> queryFailedIds = new ArrayList<>();
 
             for (KickScrewPriceDO kickScrewPriceDO : kickScrewPriceDOS) {
                 // 检查暂停或取消状态
@@ -554,7 +556,17 @@ public class KickScrewService {
                     continue;
                 }
                 Integer price = kickScrewPriceDO.getPrice();
-                Integer poisonPrice = priceManager.getPoisonPrice(modelNo, euSize);
+                Integer poisonPrice;
+                try {
+                    poisonPrice = priceManager.getPoisonPriceOrThrow(modelNo, euSize);
+                } catch (PoisonPriceUnavailableException e) {
+                    // 查价失败不等于得物无价，不能下架
+                    Long taskItemId = priceToTaskItemIdMap.get(kickScrewPriceDO);
+                    if (taskItemId != null) {
+                        queryFailedIds.add(taskItemId);
+                    }
+                    continue;
+                }
                 Integer minExpectProfit = ShoesUtil.isThreeFiveModel(modelNo, euSize) ? PoisonSwitch.MIN_THREE_PROFIT : PoisonSwitch.MIN_PROFIT;
 
                 // 计算需要判断盈利的价格
@@ -602,6 +614,9 @@ public class KickScrewService {
                 // 无须下架的商品
                 if (!noNeedDeleteIds.isEmpty()) {
                     taskItemMapper.batchUpdateResult(noNeedDeleteIds, "无须下架");
+                }
+                if (!queryFailedIds.isEmpty()) {
+                    taskItemMapper.batchUpdateResult(queryFailedIds, "跳过-得物查价失败");
                 }
             }
         }
