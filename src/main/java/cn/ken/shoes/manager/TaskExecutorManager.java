@@ -381,6 +381,10 @@ public class TaskExecutorManager {
         if ("ebay".equals(source.getPlatform()) && taskType == TaskTypeEnum.EBAY_FETCH_LISTINGS) {
             return ebayListingManageService.startFetch(params.getString("scope"), params.getInteger("viewDays"));
         }
+        if ("ebay".equals(source.getPlatform()) && taskType == TaskTypeEnum.EBAY_REBIND_DECOUPLED) {
+            return ebayListingManageService.startRebindDecoupled(
+                    params.getInteger("maxCount"), params.getBoolean("dryRun"), null);
+        }
         if ("ebay".equals(source.getPlatform()) && (taskType == TaskTypeEnum.EBAY_END_LISTINGS
                 || taskType == TaskTypeEnum.EBAY_RELIST_LISTINGS)) {
             var snapshot = taskInputSnapshotStore.loadEbayItemIdInput(source.getId());
@@ -531,7 +535,7 @@ public class TaskExecutorManager {
             case EBAY_FETCH_ORDERS -> startEbayFetchOrders(params.getInteger("days"));
             case EBAY_ADD_TRACKING -> null;
             case EBAY_PROFIT_PRICE, EBAY_PROMO_PROFIT_PRICE -> null;
-            case EBAY_FETCH_LISTINGS, EBAY_END_LISTINGS, EBAY_RELIST_LISTINGS, EBAY_SET_PRICE, EBAY_SET_QUANTITY -> null;
+            case EBAY_FETCH_LISTINGS, EBAY_END_LISTINGS, EBAY_RELIST_LISTINGS, EBAY_REBIND_DECOUPLED, EBAY_SET_PRICE, EBAY_SET_QUANTITY -> null;
         };
     }
 

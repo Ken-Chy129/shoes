@@ -13,6 +13,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -518,6 +519,37 @@ class EbaySellApiClientTest {
         assertThat(body.getInteger("availableQuantity")).isEqualTo(1);
         assertThat(body.getString("categoryId")).isEqualTo("15709");
         assertThat(body).doesNotContainKeys("offerId", "status", "listing");
+    }
+
+    @Test
+    void updatesOfferPriceAndQuantityAndSkipsPutWhenUnchanged() throws Exception {
+        server.enqueue(jsonResponse("""
+                {"offerId":"offer-1","sku":"SKU-1","marketplaceId":"EBAY_US","format":"FIXED_PRICE",
+                 "status":"UNPUBLISHED","availableQuantity":0,"categoryId":"15709",
+                 "pricingSummary":{"price":{"value":"120.00","currency":"USD"}},
+                 "listing":{"listingId":"old-1","listingStatus":"ENDED"}}
+                """));
+        server.enqueue(new MockResponse().setResponseCode(204));
+
+        client.updateOfferPriceAndQuantity("offer-1", new BigDecimal("185.5"), "USD", 2, "en-US");
+
+        server.takeRequest(); // GET
+        RecordedRequest put = server.takeRequest();
+        assertThat(put.getMethod()).isEqualTo("PUT");
+        JSONObject body = JSON.parseObject(put.getBody().readUtf8());
+        assertThat(body.getInteger("availableQuantity")).isEqualTo(2);
+        assertThat(body.getJSONObject("pricingSummary").getJSONObject("price").getString("value")).isEqualTo("185.50");
+        assertThat(body.getJSONObject("pricingSummary").getJSONObject("price").getString("currency")).isEqualTo("USD");
+        assertThat(body).doesNotContainKeys("offerId", "status", "listing");
+
+        // Second call with identical price & quantity should only GET and skip PUT.
+        server.enqueue(jsonResponse("""
+                {"offerId":"offer-1","sku":"SKU-1","status":"UNPUBLISHED","availableQuantity":2,
+                 "pricingSummary":{"price":{"value":"185.50","currency":"USD"}}}
+                """));
+        int before = server.getRequestCount();
+        client.updateOfferPriceAndQuantity("offer-1", new BigDecimal("185.50"), "USD", 2, "en-US");
+        assertThat(server.getRequestCount() - before).isEqualTo(1);
     }
 
     private MockResponse jsonResponse(String body) {

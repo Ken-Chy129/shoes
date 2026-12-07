@@ -23,6 +23,7 @@ const TASK_TYPE = {
     EBAY_RELIST_LISTINGS: 'ebay_relist_listings',
     EBAY_SET_PRICE: 'ebay_set_price',
     EBAY_SET_QUANTITY: 'ebay_set_quantity',
+    EBAY_REBIND_DECOUPLED: 'ebay_rebind_decoupled',
 };
 
 enum TASK_API {
@@ -109,6 +110,7 @@ enum TASK_API {
     EBAY_SET_PRICE_TEMPLATE = '/api/task/ebay/setPriceTemplate',
     EBAY_START_SET_QUANTITY = '/api/task/ebay/startSetQuantity',
     EBAY_SET_QUANTITY_TEMPLATE = '/api/task/ebay/setQuantityTemplate',
+    EBAY_START_REBIND_DECOUPLED = '/api/task/ebay/startRebindDecoupled',
 }
 
 export {TASK_API, TASK_TYPE}

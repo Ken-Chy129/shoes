@@ -19,6 +19,7 @@ import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -336,19 +337,80 @@ public class EbaySellApiClient {
 
     /**
      * 更新单个 offer（含 UNPUBLISHED 状态）的可售数量，保留其余政策与定价字段。
-     * PUT /offer/{offerId} 是整对象替换，因此先读取再去掉只读响应字段（offerId/status/listing）。
      */
     public void updateOfferQuantity(String offerId, int quantity, String contentLanguage) {
         if (quantity < 0) {
             throw new IllegalArgumentException("offer quantity cannot be negative");
         }
+        updateOfferPriceAndQuantity(offerId, null, null, quantity, contentLanguage);
+    }
+
+    /**
+     * 更新单个 offer（含 UNPUBLISHED 状态）的价格与/或可售数量，保留其余政策与描述字段。
+     * PUT /offer/{offerId} 是整对象替换，因此先读取再去掉只读响应字段（offerId/status/listing）。
+     * 若价格与数量均已与目标值一致，则跳过 PUT 写入。
+     */
+    public void updateOfferPriceAndQuantity(String offerId, BigDecimal price, String currency,
+                                            Integer quantity, String contentLanguage) {
+        if (price == null && quantity == null) {
+            throw new IllegalArgumentException("price or quantity is required");
+        }
+        if (quantity != null && quantity < 0) {
+            throw new IllegalArgumentException("offer quantity cannot be negative");
+        }
+        if (price != null && price.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException("offer price must be positive");
+        }
         JSONObject current = getOffer(offerId);
+        BigDecimal targetPrice = price == null ? null : price.setScale(2, RoundingMode.HALF_UP);
+        boolean quantityMatches = quantity == null
+                || (current.getInteger("availableQuantity") != null
+                && current.getInteger("availableQuantity").intValue() == quantity.intValue());
+        boolean priceMatches = targetPrice == null || offerPriceMatches(current, targetPrice, currency);
+        if (quantityMatches && priceMatches) {
+            return;
+        }
         JSONObject payload = JSONObject.parseObject(current.toJSONString());
         payload.remove("offerId");
         payload.remove("status");
         payload.remove("listing");
-        payload.put("availableQuantity", quantity);
+        if (quantity != null) {
+            payload.put("availableQuantity", quantity);
+        }
+        if (targetPrice != null) {
+            JSONObject pricing = payload.getJSONObject("pricingSummary");
+            if (pricing == null) {
+                pricing = new JSONObject(true);
+                payload.put("pricingSummary", pricing);
+            }
+            JSONObject priceObj = pricing.getJSONObject("price");
+            String resolvedCurrency = currency != null && !currency.isBlank()
+                    ? currency.trim()
+                    : (priceObj != null && priceObj.getString("currency") != null
+                    ? priceObj.getString("currency") : "USD");
+            pricing.put("price", new JSONObject(true)
+                    .fluentPut("currency", resolvedCurrency)
+                    .fluentPut("value", targetPrice.toPlainString()));
+        }
         updateOffer(offerId, payload, contentLanguage);
+    }
+
+    private static boolean offerPriceMatches(JSONObject offer, BigDecimal targetPrice, String currency) {
+        JSONObject pricing = offer.getJSONObject("pricingSummary");
+        JSONObject priceObj = pricing == null ? null : pricing.getJSONObject("price");
+        if (priceObj == null || priceObj.getString("value") == null) {
+            return false;
+        }
+        try {
+            BigDecimal currentPrice = new BigDecimal(priceObj.getString("value").trim());
+            if (currentPrice.compareTo(targetPrice) != 0) {
+                return false;
+            }
+            return currency == null || currency.isBlank()
+                    || currency.trim().equalsIgnoreCase(priceObj.getString("currency"));
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     /** bulkUpdatePriceQuantity 单次请求最多 25 个 offer。 */

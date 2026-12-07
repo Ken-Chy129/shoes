@@ -72,6 +72,21 @@ public class EbayListingManageController {
         return startWithExcel(file, EbaySetQuantityExcel.class, "指定尺码改库存模板", null, service::startSetQuantity);
     }
 
+    /** body: maxCount(可选，默认0=全部), dryRun(可选，默认false), itemIds(可选，指定刊登编号列表)。 */
+    @PostMapping("startRebindDecoupled")
+    public Result<String> startRebindDecoupled(@RequestBody(required = false) JSONObject body) {
+        try {
+            Integer maxCount = body == null ? null : body.getInteger("maxCount");
+            Boolean dryRun = body == null ? null : body.getBoolean("dryRun");
+            List<String> itemIds = body == null || body.getJSONArray("itemIds") == null
+                    ? null : body.getJSONArray("itemIds").toJavaList(String.class);
+            Long taskId = service.startRebindDecoupled(maxCount, dryRun, itemIds);
+            return taskId == null ? Result.buildError(BUSY) : Result.buildSuccess(String.valueOf(taskId));
+        } catch (IllegalArgumentException e) {
+            return Result.buildError(e.getMessage());
+        }
+    }
+
     @GetMapping("endListingsTemplate")
     public void endListingsTemplate(HttpServletResponse response) throws IOException {
         writeTemplate(response, "按编号下架模板", "物品编号", EbayItemIdExcel.class, List.of(

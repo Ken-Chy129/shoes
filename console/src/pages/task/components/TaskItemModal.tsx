@@ -599,7 +599,7 @@ const TaskItemModal: React.FC<TaskItemModalProps> = ({visible, taskId, onClose, 
 
     const ebayManageColumns = [
         {title: '物品编号', dataIndex: 'listingId', key: 'listingId', width: 130},
-        ...(taskType === 'ebay_relist_listings'
+        ...((taskType === 'ebay_relist_listings' || taskType === 'ebay_rebind_decoupled')
             ? [{title: '新物品编号', dataIndex: 'offerId', key: 'offerId', width: 130}] : []),
         ...(taskType === 'ebay_set_price' ? [
             {title: '尺码', dataIndex: 'size', key: 'size', width: 70},
@@ -670,7 +670,7 @@ const TaskItemModal: React.FC<TaskItemModalProps> = ({visible, taskId, onClose, 
         ? ebayTrackingColumns
         : taskType === 'ebay_fetch_listings'
         ? ebayFetchListingColumns
-        : (taskType === 'ebay_end_listings' || taskType === 'ebay_relist_listings' || taskType === 'ebay_set_price' || taskType === 'ebay_set_quantity')
+        : (taskType === 'ebay_end_listings' || taskType === 'ebay_relist_listings' || taskType === 'ebay_rebind_decoupled' || taskType === 'ebay_set_price' || taskType === 'ebay_set_quantity')
         ? ebayManageColumns
         : (taskType === 'ebay_profit_price' || taskType === 'eBay盈利改价' || taskType === 'ebay_promo_profit_price' || taskType === 'eBay活动改价')
         ? ebayProfitColumns
@@ -713,6 +713,7 @@ const TaskItemModal: React.FC<TaskItemModalProps> = ({visible, taskId, onClose, 
                                 : taskType === 'ebay_fetch_listings' ? '刊登列表（导出为一个尺码一行的完整明细）'
                                 : taskType === 'ebay_end_listings' ? '按编号下架明细'
                                 : taskType === 'ebay_relist_listings' ? '按编号重新上架明细'
+                                : taskType === 'ebay_rebind_decoupled' ? '修复脱钩刊登明细'
                                 : taskType === 'ebay_set_price' ? '指定尺码改价明细'
                                 : taskType === 'ebay_set_quantity' ? '指定尺码改库存明细'
                                 : (taskType === 'ebay_promo_profit_price' || taskType === 'eBay活动改价') ? 'eBay活动改价明细'
@@ -841,7 +842,7 @@ const TaskItemModal: React.FC<TaskItemModalProps> = ({visible, taskId, onClose, 
                         : (taskType === 'ebay_fetch_orders' || taskType === 'eBay获取订单') ? 1860
                         : (taskType === 'ebay_add_tracking' || taskType === 'eBay添加追踪号码') ? 1400
                         : taskType === 'ebay_fetch_listings' ? 1900
-                        : (taskType === 'ebay_end_listings' || taskType === 'ebay_relist_listings' || taskType === 'ebay_set_price' || taskType === 'ebay_set_quantity') ? 1400
+                        : (taskType === 'ebay_end_listings' || taskType === 'ebay_relist_listings' || taskType === 'ebay_rebind_decoupled' || taskType === 'ebay_set_price' || taskType === 'ebay_set_quantity') ? 1400
                         : (taskType === 'ebay_profit_price' || taskType === 'eBay盈利改价' || taskType === 'ebay_promo_profit_price' || taskType === 'eBay活动改价') ? 1600
                         : isCustodialListings ? 1410
                         : taskType === 'purchase' ? 1700

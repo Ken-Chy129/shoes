@@ -75,6 +75,7 @@ public class EbayListingManageService {
     public static final String RELIST_TASK_TYPE = "ebay_relist_listings";
     public static final String SET_PRICE_TASK_TYPE = "ebay_set_price";
     public static final String SET_QUANTITY_TASK_TYPE = "ebay_set_quantity";
+    public static final String REBIND_DECOUPLED_TASK_TYPE = "ebay_rebind_decoupled";
     public static final int MAX_QUANTITY = 100;
 
     public static final String SCOPE_ACTIVE = "active";
@@ -192,6 +193,32 @@ public class EbayListingManageService {
         return launch(SET_QUANTITY_TASK_TYPE, new JSONObject(true).fluentPut("inputCount", targets.size()),
                 taskId -> snapshotStore.saveEbaySetQuantityInput(taskId, snapshot),
                 (taskId, cancelled) -> runSetQuantity(taskId, targets, cancelled));
+    }
+
+    /**
+     * 清理历史真脱钩刊登：扫描（或按指定编号）由 RelistFixedPriceItem 产生、已与 Inventory offer 脱钩的在售刊登，
+     * 先把线上实时价格和库存同步回 Inventory offer，再按 10 条/批下架原脱钩刊登并用 Inventory API 立即重新发布，
+     * 恢复 offer 绑定，彻底消除后续改价对 Trading API ReviseInventoryStatus 的消耗。
+     *
+     * @param maxCount 单次最多处理的确认脱钩刊登数（null 或 0 表示不限制）
+     * @param dryRun   true 表示只扫描核验并记录清单，不下架也不重发布
+     * @param itemIds  可选；为空时自动扫描全店在售刊登里 RelistParentID 非空的条目
+     */
+    public synchronized Long startRebindDecoupled(Integer maxCount, Boolean dryRun, List<String> itemIds) {
+        int limit = maxCount == null ? 0 : maxCount;
+        if (limit < 0 || limit > MAX_INPUT_ROWS) {
+            throw new IllegalArgumentException("处理上限需在0到" + MAX_INPUT_ROWS + "之间（0表示全部）");
+        }
+        boolean dry = Boolean.TRUE.equals(dryRun);
+        List<String> normalizedIds = normalizeOptionalItemIds(itemIds);
+        JSONObject params = new JSONObject(true)
+                .fluentPut("maxCount", limit)
+                .fluentPut("dryRun", dry);
+        if (!normalizedIds.isEmpty()) {
+            params.put("inputCount", normalizedIds.size());
+        }
+        return launch(REBIND_DECOUPLED_TASK_TYPE, params, null,
+                (taskId, cancelled) -> runRebindDecoupled(taskId, limit, dry, normalizedIds, cancelled));
     }
 
     public void cancel(Long taskId) {
@@ -898,6 +925,570 @@ public class EbayListingManageService {
         } catch (Exception e) {
             log.warn("eBay映射刊登号更新失败, {} -> {}", oldItemId, newItemId, e);
         }
+    }
+
+    // ==================== 修复脱钩刊登 ====================
+
+    private record RebindCandidate(String itemId, String relinkFromId, String groupKey, boolean isGroup,
+                                   boolean offerNeedsWithdraw, List<EbayListingDO> own, SellerListing liveListing) {
+    }
+
+    /**
+     * 清理真脱钩刊登：
+     * 1. 拉取在售刊登（或按指定编号读取），筛出 RelistParentID 非空且本地有系统上架映射的条目，跳过同组存在多条在架刊登的冲突组；
+     * 2. 用 Inventory API 逐条核验 offer 确实未绑定到当前在售刊登（0 Trading 额度）；
+     * 3. 演练模式到此为止；正式模式下按 10 条/批先同步实时价格与库存回 offer，再用 EndItems 批量下架原刊登，
+     *    下架后立即走 Inventory API 重新发布并更新本地 listingId 映射（绝不回退 RelistFixedPriceItem）。
+     */
+    void runRebindDecoupled(Long taskId, int maxCount, boolean dryRun, List<String> explicitItemIds,
+                            AtomicBoolean cancelled) {
+        int scanned = 0;
+        int candidatesCount = 0;
+        int confirmedCount = 0;
+        int rebound = 0;
+        int skipped = 0;
+        int failed = 0;
+        JSONObject progress = new JSONObject(true)
+                .fluentPut("dryRun", dryRun)
+                .fluentPut("scanned", 0)
+                .fluentPut("candidates", 0)
+                .fluentPut("confirmed", 0)
+                .fluentPut("rebound", 0)
+                .fluentPut("skipped", 0)
+                .fluentPut("failed", 0);
+
+        Map<String, SellerListing> activeById = new LinkedHashMap<>();
+        List<String> candidateIds = new ArrayList<>();
+        if (explicitItemIds == null || explicitItemIds.isEmpty()) {
+            Instant now = clock.instant();
+            List<SellerListing> activeList = new ArrayList<>();
+            fetchWindow(taskId, now, now.plus(Duration.ofDays(ENDED_LOOKBACK_DAYS)), activeList, cancelled, progress,
+                    "active");
+            if (cancelled.get()) {
+                finish(taskId, cancelled, 0, "已取消");
+                return;
+            }
+            for (SellerListing listing : activeList) {
+                if (listing.active() && notBlank(listing.itemId())) {
+                    activeById.put(listing.itemId().trim(), listing);
+                }
+            }
+            scanned = activeById.size();
+            for (SellerListing listing : activeById.values()) {
+                if (notBlank(listing.relistParentId())) {
+                    candidateIds.add(listing.itemId().trim());
+                }
+            }
+        } else {
+            candidateIds.addAll(explicitItemIds);
+            scanned = candidateIds.size();
+            for (String itemId : candidateIds) {
+                if (cancelled.get()) {
+                    finish(taskId, cancelled, 0, "已取消");
+                    return;
+                }
+                try {
+                    SellerListing live = tradingClient.getItem(itemId);
+                    if (live != null && live.active()) {
+                        activeById.put(itemId, live);
+                    }
+                } catch (EbayQuotaExceededException e) {
+                    throw e;
+                } catch (RuntimeException e) {
+                    log.warn("修复脱钩读取刊登实时信息失败, taskId:{}, itemId:{}, {}", taskId, itemId, safeError(e));
+                }
+            }
+        }
+
+        candidatesCount = candidateIds.size();
+        progress.put("scanned", scanned);
+        progress.put("candidates", candidatesCount);
+        writeProgress(taskId, candidatesCount, 0, progress);
+
+        if (candidateIds.isEmpty()) {
+            finish(taskId, cancelled, 0, "未发现需要修复的脱钩刊登");
+            return;
+        }
+
+        Map<String, List<EbayListingDO>> mappingsById = mappingsByListing(candidateIds);
+        Set<String> parentLookup = new LinkedHashSet<>();
+        for (String itemId : candidateIds) {
+            if (!mappingsById.containsKey(itemId)) {
+                SellerListing live = activeById.get(itemId);
+                if (live != null && notBlank(live.relistParentId())) {
+                    parentLookup.add(live.relistParentId().trim());
+                }
+            }
+        }
+        Map<String, List<EbayListingDO>> parentMappings = parentLookup.isEmpty()
+                ? Map.of() : mappingsByListing(parentLookup);
+
+        // 统计每个商品组在 eBay 当前活跃刊登数，避免对「同组多条在架」的复杂组做破坏性操作。
+        Map<String, Set<String>> activeGroupListings = new HashMap<>();
+        if (!activeById.isEmpty()) {
+            try {
+                for (EbayListingDO row : listingMapper.selectActive()) {
+                    String lid = row.getListingId() == null ? null : row.getListingId().trim();
+                    if (!notBlank(lid) || !activeById.containsKey(lid)) {
+                        continue;
+                    }
+                    String gk = safeGroupKey(row);
+                    if (gk != null) {
+                        activeGroupListings.computeIfAbsent(gk, k -> new LinkedHashSet<>()).add(lid);
+                    }
+                }
+            } catch (RuntimeException e) {
+                log.warn("修复脱钩：读取本地在售映射用于冲突检测失败", e);
+            }
+        }
+
+        // 预统计候选里每个 groupKey 出现次数（含 parentMapping 匹配到的条目）。
+        Map<String, Set<String>> candidateGroupListings = new HashMap<>();
+        Map<String, List<EbayListingDO>> resolvedOwn = new LinkedHashMap<>();
+        Map<String, String> resolvedRelinkFrom = new HashMap<>();
+        Map<String, String> resolvedGroupKey = new HashMap<>();
+        for (String itemId : candidateIds) {
+            List<EbayListingDO> own = mappingsById.get(itemId);
+            String relinkFrom = itemId;
+            if (own == null || own.isEmpty()) {
+                SellerListing live = activeById.get(itemId);
+                String parentId = live == null ? null : live.relistParentId();
+                if (notBlank(parentId)) {
+                    List<EbayListingDO> byParent = parentMappings.get(parentId.trim());
+                    if (byParent != null && !byParent.isEmpty()
+                            && byParent.stream().allMatch(m -> !"active".equalsIgnoreCase(m.getStatus()))) {
+                        own = byParent;
+                        relinkFrom = parentId.trim();
+                    }
+                }
+            }
+            if (own != null && !own.isEmpty()) {
+                resolvedOwn.put(itemId, own);
+                resolvedRelinkFrom.put(itemId, relinkFrom);
+                String gk = safeGroupKey(own.get(0));
+                if (gk != null) {
+                    resolvedGroupKey.put(itemId, gk);
+                    candidateGroupListings.computeIfAbsent(gk, k -> new LinkedHashSet<>()).add(itemId);
+                }
+            }
+        }
+
+        List<RebindCandidate> confirmed = new ArrayList<>();
+        int checked = 0;
+        for (String itemId : candidateIds) {
+            if (cancelled.get()) {
+                break;
+            }
+            if (maxCount > 0 && confirmedCount >= maxCount) {
+                break;
+            }
+            checked++;
+            SellerListing live = activeById.get(itemId);
+            List<EbayListingDO> own = resolvedOwn.getOrDefault(itemId, List.of());
+            if (own.isEmpty()) {
+                skipped++;
+                recordEnd(taskId, itemId, List.of(), "跳过(本地无系统上架映射)");
+                updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
+                        confirmedCount, rebound, skipped, failed);
+                continue;
+            }
+            String groupKey = resolvedGroupKey.get(itemId);
+            if (!notBlank(groupKey)) {
+                skipped++;
+                recordEnd(taskId, itemId, own, "跳过(缺少货号或区域，无法确定商品组)");
+                updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
+                        confirmedCount, rebound, skipped, failed);
+                continue;
+            }
+            Set<String> allActiveInGroup = new LinkedHashSet<>(activeGroupListings.getOrDefault(groupKey, Set.of()));
+            allActiveInGroup.addAll(candidateGroupListings.getOrDefault(groupKey, Set.of()));
+            if (allActiveInGroup.size() > 1) {
+                skipped++;
+                recordEnd(taskId, itemId, own, "跳过(同商品组存在多条在架刊登: " + String.join(",", allActiveInGroup) + ")");
+                updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
+                        confirmedCount, rebound, skipped, failed);
+                continue;
+            }
+            if (live != null && !live.variations().isEmpty()
+                    && live.variations().stream().allMatch(v -> v.available() <= 0)) {
+                skipped++;
+                recordEnd(taskId, itemId, own, "跳过(当前全部尺码库存为0，避免误恢复有货)");
+                updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
+                        confirmedCount, rebound, skipped, failed);
+                continue;
+            }
+            List<EbayListingDO> withOffer = own.stream()
+                    .filter(m -> notBlank(m.getSku()) && notBlank(m.getOfferId()))
+                    .toList();
+            if (withOffer.isEmpty()) {
+                skipped++;
+                recordEnd(taskId, itemId, own, "跳过(缺少有效SKU或offerId)");
+                updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
+                        confirmedCount, rebound, skipped, failed);
+                continue;
+            }
+
+            // 用 Inventory API 核验是否真脱钩，以及商品组/offer 是否存在（0 Trading 额度）
+            boolean isGroup;
+            try {
+                isGroup = sellClient.getInventoryItemGroup(groupKey).isPresent();
+            } catch (RuntimeException e) {
+                failed++;
+                recordEnd(taskId, itemId, own, "核验商品组失败(" + safeError(e) + ")");
+                updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
+                        confirmedCount, rebound, skipped, failed);
+                continue;
+            }
+            if (!isGroup && withOffer.size() > 1) {
+                skipped++;
+                recordEnd(taskId, itemId, own, "跳过(eBay商品组不存在，无法整组重绑)");
+                updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
+                        confirmedCount, rebound, skipped, failed);
+                continue;
+            }
+
+            JSONObject sampleOffer;
+            try {
+                sampleOffer = fetchFirstExistingOffer(withOffer);
+            } catch (RuntimeException e) {
+                failed++;
+                recordEnd(taskId, itemId, own, "核验offer失败(" + safeError(e) + ")");
+                updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
+                        confirmedCount, rebound, skipped, failed);
+                continue;
+            }
+            if (sampleOffer == null) {
+                skipped++;
+                recordEnd(taskId, itemId, own, "跳过(eBay侧Inventory offer不存在)");
+                updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
+                        confirmedCount, rebound, skipped, failed);
+                continue;
+            }
+
+            String offerStatus = sampleOffer.getString("status");
+            JSONObject offerListing = sampleOffer.getJSONObject("listing");
+            String offerListingId = offerListing == null ? null : offerListing.getString("listingId");
+            String offerListingStatus = offerListing == null ? null : offerListing.getString("listingStatus");
+            boolean offerNeedsWithdraw = false;
+            if ("PUBLISHED".equalsIgnoreCase(offerStatus)) {
+                if (itemId.equals(offerListingId)) {
+                    skipped++;
+                    recordEnd(taskId, itemId, own, "跳过(offer已绑定当前刊登，无需修复)");
+                    updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
+                            confirmedCount, rebound, skipped, failed);
+                    continue;
+                }
+                if (notBlank(offerListingId) && (activeById.containsKey(offerListingId)
+                        || "ACTIVE".equalsIgnoreCase(offerListingStatus)
+                        || "OUT_OF_STOCK".equalsIgnoreCase(offerListingStatus))) {
+                    skipped++;
+                    recordEnd(taskId, itemId, own, "跳过(offer仍绑定在另一在架刊登 " + offerListingId + ")");
+                    updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
+                            confirmedCount, rebound, skipped, failed);
+                    continue;
+                }
+                offerNeedsWithdraw = true;
+            }
+
+            confirmedCount++;
+            if (dryRun) {
+                recordEnd(taskId, itemId, own, "确认脱钩(演练模式未改动，可重绑)");
+            } else {
+                confirmed.add(new RebindCandidate(itemId, resolvedRelinkFrom.get(itemId), groupKey, isGroup,
+                        offerNeedsWithdraw, own, live));
+            }
+            updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
+                    confirmedCount, rebound, skipped, failed);
+        }
+
+        if (dryRun || cancelled.get() || confirmed.isEmpty()) {
+            updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
+                    confirmedCount, rebound, skipped, failed);
+            finish(taskId, cancelled, failed, dryRun
+                    ? "演练扫描完成：确认脱钩 " + confirmedCount + "，跳过 " + skipped + "，失败 " + failed
+                    : "修复脱钩完成：成功 " + rebound + "，跳过 " + skipped + "，失败 " + failed);
+            return;
+        }
+
+        // 正式执行：按 10 条/批先同步实时价与库存回 Inventory offer，再批量 EndItems 下架原刊登并立即重发布
+        int processedConfirmed = 0;
+        for (int from = 0; from < confirmed.size() && !cancelled.get();
+             from += EbayTradingApiClient.END_ITEMS_LIMIT) {
+            List<RebindCandidate> wave = confirmed.subList(from,
+                    Math.min(from + EbayTradingApiClient.END_ITEMS_LIMIT, confirmed.size()));
+            List<RebindCandidate> readyToEnd = new ArrayList<>();
+            Map<String, Map<String, SyncedSnapshot>> syncedSnapshots = new HashMap<>();
+
+            for (RebindCandidate candidate : wave) {
+                if (cancelled.get()) {
+                    break;
+                }
+                try {
+                    Map<String, SyncedSnapshot> synced = prepareInventoryForRebind(candidate);
+                    if (synced.isEmpty()) {
+                        failed++;
+                        recordEnd(taskId, candidate.itemId(), candidate.own(),
+                                "同步Inventory offer失败(无可用offer)，未下架原刊登");
+                    } else {
+                        syncedSnapshots.put(candidate.itemId(), synced);
+                        readyToEnd.add(candidate);
+                    }
+                } catch (RuntimeException e) {
+                    failed++;
+                    recordEnd(taskId, candidate.itemId(), candidate.own(),
+                            "同步Inventory offer失败，未下架原刊登(" + safeError(e) + ")");
+                    log.warn("修复脱钩同步offer失败，保留原刊登, taskId:{}, itemId:{}, {}",
+                            taskId, candidate.itemId(), safeError(e));
+                }
+            }
+            if (cancelled.get() || readyToEnd.isEmpty()) {
+                processedConfirmed += wave.size();
+                updateRebindProgress(taskId, confirmed.size(), processedConfirmed, progress, scanned, candidatesCount,
+                        confirmedCount, rebound, skipped, failed);
+                continue;
+            }
+
+            List<String> endBatch = readyToEnd.stream().map(RebindCandidate::itemId).toList();
+            Map<String, EbayTradingApiClient.EndItemResult> endResults = new HashMap<>();
+            try {
+                for (EbayTradingApiClient.EndItemResult r : tradingClient.endItems(endBatch)) {
+                    endResults.put(r.itemId(), r);
+                }
+            } catch (EbayQuotaExceededException e) {
+                for (RebindCandidate c : readyToEnd) {
+                    failed++;
+                    recordEnd(taskId, c.itemId(), c.own(), "下架原刊登触发Trading限流，中止(" + safeError(e) + ")");
+                }
+                updateRebindProgress(taskId, confirmed.size(), processedConfirmed + wave.size(), progress,
+                        scanned, candidatesCount, confirmedCount, rebound, skipped, failed);
+                taskMapper.updateTaskFailed(taskId, "修复脱钩中途触发Trading限流：已成功 " + rebound + "，" + safeError(e));
+                return;
+            } catch (RuntimeException e) {
+                log.warn("修复脱钩批量下架异常, taskId:{}, itemIds:{}", taskId, endBatch, e);
+                for (RebindCandidate c : readyToEnd) {
+                    failed++;
+                    recordEnd(taskId, c.itemId(), c.own(), "批量下架原刊登失败(" + safeError(e) + ")");
+                }
+                processedConfirmed += wave.size();
+                updateRebindProgress(taskId, confirmed.size(), processedConfirmed, progress, scanned, candidatesCount,
+                        confirmedCount, rebound, skipped, failed);
+                continue;
+            }
+
+            for (RebindCandidate candidate : readyToEnd) {
+                EbayTradingApiClient.EndItemResult endResult = endResults.get(candidate.itemId());
+                if (endResult == null || (!endResult.ended() && !endResult.alreadyEnded())) {
+                    failed++;
+                    String err = endResult == null ? "未返回下架结果" : endResult.error();
+                    recordEnd(taskId, candidate.itemId(), candidate.own(), "下架原脱钩刊登失败(" + err + ")");
+                    continue;
+                }
+                String newItemId = null;
+                String resultText;
+                try {
+                    newItemId = republishAfterEndForRebind(candidate);
+                    relink(candidate.relinkFromId(), newItemId);
+                    updateSyncedLocalSnapshots(syncedSnapshots.getOrDefault(candidate.itemId(), Map.of()));
+                    rebound++;
+                    resultText = "修复成功，新编号 " + newItemId;
+                } catch (Exception e) {
+                    failed++;
+                    markEnded(candidate.itemId());
+                    resultText = "原刊登已下架，Inventory重发布失败(" + safeError(e) + ")";
+                    log.warn("修复脱钩下架后重发布失败, taskId:{}, oldItemId:{}, groupKey:{}",
+                            taskId, candidate.itemId(), candidate.groupKey(), e);
+                }
+                TaskItemDO item = recordEnd(taskId, candidate.itemId(), candidate.own(), resultText);
+                if (newItemId != null && item != null) {
+                    item.setOfferId(newItemId);
+                    taskItemMapper.updateById(item);
+                }
+            }
+            processedConfirmed += wave.size();
+            updateRebindProgress(taskId, confirmed.size(), processedConfirmed, progress, scanned, candidatesCount,
+                    confirmedCount, rebound, skipped, failed);
+        }
+
+        finish(taskId, cancelled, failed, "修复脱钩完成：成功 " + rebound + "，跳过 " + skipped + "，失败 " + failed);
+    }
+
+    private record SyncedSnapshot(BigDecimal price, Integer quantity) {
+    }
+
+    private Map<String, SyncedSnapshot> prepareInventoryForRebind(RebindCandidate candidate) {
+        if (candidate.offerNeedsWithdraw()) {
+            try {
+                if (candidate.isGroup()) {
+                    sellClient.withdrawOfferByInventoryItemGroup(candidate.groupKey(),
+                            properties.getDefaultMarketplaceId());
+                } else {
+                    sellClient.withdrawOffer(candidate.own().get(0).getOfferId());
+                }
+            } catch (RuntimeException e) {
+                log.warn("修复脱钩预撤回旧offer失败（继续尝试同步）, itemId:{}, {}", candidate.itemId(), safeError(e));
+            }
+        }
+        Map<String, ListingVariation> liveBySku = new HashMap<>();
+        if (candidate.liveListing() != null) {
+            for (ListingVariation variation : candidate.liveListing().variations()) {
+                if (notBlank(variation.sku())) {
+                    liveBySku.put(variation.sku().trim(), variation);
+                }
+            }
+        }
+        String contentLanguage = properties.getDefaultContentLanguage();
+        String currency = properties.getDefaultCurrency();
+        Map<String, SyncedSnapshot> synced = new LinkedHashMap<>();
+        RuntimeException lastError = null;
+        for (EbayListingDO mapping : candidate.own()) {
+            if (!notBlank(mapping.getSku()) || !notBlank(mapping.getOfferId())) {
+                continue;
+            }
+            String sku = mapping.getSku().trim();
+            ListingVariation liveVar = liveBySku.get(sku);
+            BigDecimal targetPrice = liveVar != null && liveVar.price() != null
+                    && liveVar.price().compareTo(BigDecimal.ZERO) > 0
+                    ? liveVar.price()
+                    : (mapping.getPrice() != null && mapping.getPrice().compareTo(BigDecimal.ZERO) > 0
+                    ? mapping.getPrice() : null);
+            Integer targetQty = liveVar != null
+                    ? liveVar.available()
+                    : (mapping.getQuantity() != null && mapping.getQuantity() >= 0 ? mapping.getQuantity() : null);
+            try {
+                if (targetQty != null) {
+                    sellClient.updateInventoryItemQuantity(sku, targetQty, contentLanguage);
+                }
+                if (targetPrice != null || targetQty != null) {
+                    sellClient.updateOfferPriceAndQuantity(mapping.getOfferId().trim(), targetPrice, currency,
+                            targetQty, contentLanguage);
+                }
+                synced.put(sku, new SyncedSnapshot(targetPrice, targetQty));
+            } catch (RuntimeException e) {
+                lastError = e;
+                log.warn("修复脱钩同步单SKU offer失败, itemId:{}, sku:{}, {}",
+                        candidate.itemId(), sku, safeError(e));
+            }
+        }
+        if (synced.isEmpty() && lastError != null) {
+            throw lastError;
+        }
+        return synced;
+    }
+
+    private String republishAfterEndForRebind(RebindCandidate candidate) {
+        if (candidate.isGroup()) {
+            try {
+                String listingId = sellClient.publishOfferByInventoryItemGroup(candidate.groupKey(),
+                        properties.getDefaultMarketplaceId());
+                if (notBlank(listingId) && !listingId.equals(candidate.itemId())) {
+                    return listingId;
+                }
+                throw new IllegalStateException("publishOfferByInventoryItemGroup未返回新刊登号(" + listingId + ")");
+            } catch (RuntimeException e) {
+                if (isZeroQuantityPublishFailure(e)) {
+                    String retried = restockAndRepublish(candidate.itemId(), candidate.groupKey(), candidate.own());
+                    if (notBlank(retried)) {
+                        return retried;
+                    }
+                }
+                throw e;
+            }
+        }
+        EbayListingDO only = candidate.own().get(0);
+        try {
+            String listingId = sellClient.publishOffer(only.getOfferId().trim());
+            if (notBlank(listingId) && !listingId.equals(candidate.itemId())) {
+                return listingId;
+            }
+            throw new IllegalStateException("publishOffer未返回新刊登号(" + listingId + ")");
+        } catch (RuntimeException e) {
+            if (isZeroQuantityPublishFailure(e)) {
+                String lang = properties.getDefaultContentLanguage();
+                sellClient.updateInventoryItemQuantity(only.getSku().trim(), 1, lang);
+                sellClient.updateOfferQuantity(only.getOfferId().trim(), 1, lang);
+                String retried = sellClient.publishOffer(only.getOfferId().trim());
+                if (notBlank(retried) && !retried.equals(candidate.itemId())) {
+                    return retried;
+                }
+            }
+            throw e;
+        }
+    }
+
+    private JSONObject fetchFirstExistingOffer(List<EbayListingDO> withOffer) {
+        for (EbayListingDO mapping : withOffer) {
+            try {
+                JSONObject offer = sellClient.getOffer(mapping.getOfferId().trim());
+                if (offer != null) {
+                    return offer;
+                }
+            } catch (EbayApiException e) {
+                if (e.getMessage() != null && e.getMessage().contains("HTTP 404")) {
+                    continue;
+                }
+                throw e;
+            }
+        }
+        return null;
+    }
+
+    private void updateSyncedLocalSnapshots(Map<String, SyncedSnapshot> synced) {
+        for (Map.Entry<String, SyncedSnapshot> entry : synced.entrySet()) {
+            SyncedSnapshot snap = entry.getValue();
+            if (snap.price() == null && snap.quantity() == null) {
+                continue;
+            }
+            try {
+                listingMapper.updatePriceAndQuantity(entry.getKey(), snap.price(), snap.quantity());
+            } catch (Exception e) {
+                log.warn("修复脱钩本地快照更新失败, sku:{}", entry.getKey(), e);
+            }
+        }
+    }
+
+    private void updateRebindProgress(Long taskId, int total, int done, JSONObject progress,
+                                      int scanned, int candidates, int confirmed,
+                                      int rebound, int skipped, int failed) {
+        progress.put("scanned", scanned);
+        progress.put("candidates", candidates);
+        progress.put("confirmed", confirmed);
+        progress.put("rebound", rebound);
+        progress.put("skipped", skipped);
+        progress.put("failed", failed);
+        writeProgress(taskId, total, done, progress);
+    }
+
+    private static String safeGroupKey(EbayListingDO mapping) {
+        if (mapping == null || !notBlank(mapping.getStyleId())) {
+            return null;
+        }
+        try {
+            return EbayListingFactory.inventoryGroupKey(mapping.getStyleId().trim(),
+                    EbayListingRegion.fromCode(mapping.getRegion()));
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static List<String> normalizeOptionalItemIds(List<String> rawIds) {
+        if (rawIds == null || rawIds.isEmpty()) {
+            return List.of();
+        }
+        Set<String> ids = new LinkedHashSet<>();
+        for (String raw : rawIds) {
+            if (!notBlank(raw)) {
+                continue;
+            }
+            String id = parseItemId(raw);
+            if (id == null) {
+                throw new IllegalArgumentException("无法识别的物品编号：" + raw.trim());
+            }
+            ids.add(id);
+        }
+        if (ids.size() > MAX_INPUT_ROWS) {
+            throw new IllegalArgumentException("单次最多" + MAX_INPUT_ROWS + "条物品编号");
+        }
+        return List.copyOf(ids);
     }
 
     // ==================== 指定尺码改价 ====================

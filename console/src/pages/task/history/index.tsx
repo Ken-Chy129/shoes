@@ -441,6 +441,23 @@ const TaskPage = () => {
                     onError: (res: any) => message.error(res.errorMsg || '获取刊登任务创建失败'),
                     onFinally: () => setCreating(false),
                 });
+            } else if (createPlatform === 'ebay' && createTaskType === 'ebay_rebind_decoupled') {
+                doPostRequest(TASK_API.EBAY_START_REBIND_DECOUPLED, {
+                    maxCount: values.ebayRebindMaxCount ?? 0,
+                    dryRun: Boolean(values.ebayRebindDryRun),
+                }, {
+                    onSuccess: (res: any) => {
+                        if (!res.success) {
+                            message.error(res.errorMsg || '修复脱钩刊登任务创建失败');
+                            return;
+                        }
+                        message.success(`修复脱钩刊登任务已创建${res.data ? ` #${res.data}` : ''}`);
+                        setCreateModalVisible(false);
+                        queryTaskList();
+                    },
+                    onError: (res: any) => message.error(res.errorMsg || '修复脱钩刊登任务创建失败'),
+                    onFinally: () => setCreating(false),
+                });
             } else if (createPlatform === 'ebay' && createTaskType === 'ebay_add_tracking') {
                 const file = values.ebayTrackingExcel?.[0]?.originFileObj;
                 if (!file) { message.error('请上传追踪号码Excel'); setCreating(false); return; }
@@ -1040,6 +1057,23 @@ const TaskPage = () => {
                         </Tooltip>;
                     } catch { return '-'; }
                 }
+                if (record.taskType === 'ebay_rebind_decoupled' && record.attributes) {
+                    try {
+                        const attrs = JSON.parse(record.attributes);
+                        if (attrs.dryRun) {
+                            return <Tooltip title={`扫描在售 ${attrs.scanned ?? 0} | 候选 ${attrs.candidates ?? 0} | 跳过 ${attrs.skipped ?? 0} | 失败 ${attrs.failed ?? 0}`}>
+                                <span style={{cursor: 'pointer', lineHeight: 1.3, display: 'inline-block'}}>
+                                    演练脱钩 {attrs.confirmed ?? 0}<br/>跳过 {attrs.skipped ?? 0}
+                                </span>
+                            </Tooltip>;
+                        }
+                        return <Tooltip title={`扫描在售 ${attrs.scanned ?? 0} | 候选 ${attrs.candidates ?? 0} | 确认脱钩 ${attrs.confirmed ?? 0} | 跳过 ${attrs.skipped ?? 0}`}>
+                            <span style={{cursor: 'pointer', lineHeight: 1.3, display: 'inline-block'}}>
+                                成功 {attrs.rebound ?? 0}<br/>失败 {attrs.failed ?? 0}
+                            </span>
+                        </Tooltip>;
+                    } catch { return '-'; }
+                }
                 if ((record.taskType === 'ebay_end_listings' || record.taskType === 'ebay_relist_listings'
                     || record.taskType === 'ebay_set_price' || record.taskType === 'ebay_set_quantity') && record.attributes) {
                     try {
@@ -1392,6 +1426,20 @@ const TaskPage = () => {
                         下载货号模板
                     </Button>
                 </div>
+            </>;
+        }
+
+        if (createPlatform === 'ebay' && createTaskType === 'ebay_rebind_decoupled') {
+            return <>
+                <Form.Item name="ebayRebindMaxCount" label="单次处理上限" initialValue={0}
+                           rules={[{type: 'number', min: 0, max: 5000, message: '请输入0到5000的整数'}]}
+                           extra="0 表示处理全部确认脱钩的刊登；如果想分批清理可填如 100 或 300">
+                    <InputNumber min={0} max={5000} precision={0} addonAfter="条" style={{width: 200}}/>
+                </Form.Item>
+                <Form.Item name="ebayRebindDryRun" label="仅演练扫描" valuePropName="checked" initialValue={false}
+                           extra="开启后只扫描并核验哪些在售刊登已脱钩，不下架也不重发布。正式执行时会先同步实时价和库存回 offer，再按10条/批下架原刊登并立即用 Inventory API 重新发布（生成新刊登号）">
+                    <Switch checkedChildren="演练" unCheckedChildren="正式执行"/>
+                </Form.Item>
             </>;
         }
 

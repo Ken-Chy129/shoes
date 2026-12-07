@@ -119,10 +119,12 @@ public class TaskItemController {
 
         if (task != null && (cn.ken.shoes.service.EbayListingManageService.END_TASK_TYPE.equals(task.getTaskType())
                 || cn.ken.shoes.service.EbayListingManageService.RELIST_TASK_TYPE.equals(task.getTaskType())
+                || cn.ken.shoes.service.EbayListingManageService.REBIND_DECOUPLED_TASK_TYPE.equals(task.getTaskType())
                 || cn.ken.shoes.service.EbayListingManageService.SET_PRICE_TASK_TYPE.equals(task.getTaskType())
                 || cn.ken.shoes.service.EbayListingManageService.SET_QUANTITY_TASK_TYPE.equals(task.getTaskType()))) {
             SimpleDateFormat manageDateFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
-            boolean relist = cn.ken.shoes.service.EbayListingManageService.RELIST_TASK_TYPE.equals(task.getTaskType());
+            boolean relist = cn.ken.shoes.service.EbayListingManageService.RELIST_TASK_TYPE.equals(task.getTaskType())
+                    || cn.ken.shoes.service.EbayListingManageService.REBIND_DECOUPLED_TASK_TYPE.equals(task.getTaskType());
             boolean setPrice = cn.ken.shoes.service.EbayListingManageService.SET_PRICE_TASK_TYPE.equals(task.getTaskType());
             boolean setQuantity = cn.ken.shoes.service.EbayListingManageService.SET_QUANTITY_TASK_TYPE
                     .equals(task.getTaskType());
