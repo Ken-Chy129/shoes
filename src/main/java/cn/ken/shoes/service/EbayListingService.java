@@ -1,7 +1,9 @@
 package cn.ken.shoes.service;
 
 import cn.ken.shoes.client.EbayApiException;
+import cn.ken.shoes.client.EbayQuotaExceededException;
 import cn.ken.shoes.client.EbaySellApiClient;
+import cn.ken.shoes.client.EbayTradingApiClient;
 import cn.ken.shoes.config.EbayProperties;
 import cn.ken.shoes.model.ebay.EbayInventoryLocationRequest;
 import cn.ken.shoes.model.ebay.EbayListingRequest;
@@ -40,19 +42,28 @@ public class EbayListingService {
     private final EbaySellApiClient apiClient;
     private final EbayProperties properties;
     private final EbayPictureService pictureService;
+    private final EbayTradingApiClient tradingClient;
     private final LongConsumer retrySleeper;
 
     @Autowired
     public EbayListingService(EbaySellApiClient apiClient, EbayProperties properties,
-                              EbayPictureService pictureService) {
-        this(apiClient, properties, pictureService, EbayListingService::sleep);
+                              EbayPictureService pictureService,
+                              EbayTradingApiClient tradingClient) {
+        this(apiClient, properties, pictureService, tradingClient, EbayListingService::sleep);
     }
 
     EbayListingService(EbaySellApiClient apiClient, EbayProperties properties,
                        EbayPictureService pictureService, LongConsumer retrySleeper) {
+        this(apiClient, properties, pictureService, null, retrySleeper);
+    }
+
+    EbayListingService(EbaySellApiClient apiClient, EbayProperties properties,
+                       EbayPictureService pictureService, EbayTradingApiClient tradingClient,
+                       LongConsumer retrySleeper) {
         this.apiClient = apiClient;
         this.properties = properties;
         this.pictureService = pictureService;
+        this.tradingClient = tradingClient;
         this.retrySleeper = retrySleeper;
     }
 
@@ -136,12 +147,14 @@ public class EbayListingService {
                 .orElse(null);
         EbayListingRequest first = variants.getFirst();
         Set<String> incomingSkus = skusOf(variants);
-        // 历史组里只保留仍在架的 SKU。已下架尺码的 offer 已经 ENDED，若继续留在
-        // variantSKUs 里，这次发布会把早已下架的尺码一起重新挂出去。
+        // 历史组里只保留仍在架且有库存的 SKU；库存为 0 但仍 PUBLISHED 的历史 SKU
+        // 默认不带入（避免 25082），但在同尺码复用或 25604 Multi-SKU 降级保护时按需使用。
         Map<String, OfferSnapshot> retainedGroupOffers = new LinkedHashMap<>();
+        Map<String, OfferSnapshot> droppedPublishedOffers = new LinkedHashMap<>();
         // 在架历史 SKU 实际使用的尺码值（读不到时为 null），后面既用来剔除
         // variesBy 里的残留值，也用来识别本次尺码是否和历史 SKU 撞车。
         Map<String, String> retainedSizeValues = new LinkedHashMap<>();
+        Map<String, String> droppedSizeValues = new LinkedHashMap<>();
         Map<String, OfferSnapshot> existingOffers = new LinkedHashMap<>();
         if (existingGroup != null) {
             for (String sku : stringValues(existingGroup.getJSONArray("variantSKUs"))) {
@@ -151,28 +164,49 @@ public class EbayListingService {
                 OfferSnapshot offer = findOffer(sku, first.getMarketplaceId());
                 if (offer != null && offer.published() && offer.inStock()) {
                     retainedGroupOffers.put(sku, offer);
+                } else if (offer != null && offer.published()) {
+                    droppedPublishedOffers.put(sku, offer);
+                    log.info("商品组{}中的历史SKU {}库存为0，默认不再带入（同尺码时复用）",
+                            inventoryItemGroupKey, sku);
                 } else {
-                    // 库存为 0 的变体会被 eBay 从 listing 上静默移除（定时改价对
-                    // 无得物价格的尺码就是这么清库存的），之后再拿它做整组发布或
-                    // 下架都会报 25082，所以这类 SKU 也当作不在架处理。
-                    log.info("商品组{}中的历史SKU {}已下架、未发布或库存为0，本次不再带入",
+                    log.info("商品组{}中的历史SKU {}已下架或未发布，本次不再带入",
                             inventoryItemGroupKey, sku);
                 }
             }
-            if (!retainedGroupOffers.isEmpty()) {
+            if (!retainedGroupOffers.isEmpty() || !droppedPublishedOffers.isEmpty()) {
                 ExistingVariation existingVariation = existingVariation(existingGroup);
-                for (String sku : retainedGroupOffers.keySet()) {
-                    retainedSizeValues.put(sku, inventoryItemSizeValue(sku, existingVariation.name()));
+                if (!retainedGroupOffers.isEmpty()) {
+                    for (String sku : retainedGroupOffers.keySet()) {
+                        retainedSizeValues.put(sku, inventoryItemSizeValue(sku, existingVariation.name()));
+                    }
+                    // EU 码换算出的美码可能和组里已在架的 USM 码一样（EU38 与 USM5.5），
+                    // 同一尺码值在组里只能出现一次，这时直接更新那条在架 SKU。
+                    reuseSkusWithSameSize(variants, existingVariation.name(), retainedSizeValues);
+                    incomingSkus = skusOf(variants);
+                    for (String sku : incomingSkus) {
+                        OfferSnapshot reused = retainedGroupOffers.remove(sku);
+                        if (reused != null) {
+                            existingOffers.put(sku, reused);
+                            retainedSizeValues.remove(sku);
+                        }
+                    }
                 }
-                // EU 码换算出的美码可能和组里已在架的 USM 码一样（EU38 与 USM5.5），
-                // 同一尺码值在组里只能出现一次，这时直接更新那条在架 SKU。
-                reuseSkusWithSameSize(variants, existingVariation.name(), retainedSizeValues);
-                incomingSkus = skusOf(variants);
-                for (String sku : incomingSkus) {
-                    OfferSnapshot reused = retainedGroupOffers.remove(sku);
-                    if (reused != null) {
-                        existingOffers.put(sku, reused);
-                        retainedSizeValues.remove(sku);
+                if (!droppedPublishedOffers.isEmpty()
+                        && hasIncomingSizeInExistingVariation(
+                                variants, existingVariation, existingOffers.keySet())) {
+                    // 组里有库存为 0 但仍 PUBLISHED 的历史 SKU，且本次提交的尺码值落在历史
+                    // variesBy 中：检查并复用同尺码历史 SKU，避免新建同码 SKU 导致 25013 重复尺码。
+                    for (String sku : droppedPublishedOffers.keySet()) {
+                        droppedSizeValues.put(sku, inventoryItemSizeValue(sku, existingVariation.name()));
+                    }
+                    reuseSkusWithSameSize(variants, existingVariation.name(), droppedSizeValues);
+                    incomingSkus = skusOf(variants);
+                    for (String sku : incomingSkus) {
+                        OfferSnapshot reused = droppedPublishedOffers.remove(sku);
+                        if (reused != null) {
+                            existingOffers.put(sku, reused);
+                            droppedSizeValues.remove(sku);
+                        }
                     }
                 }
             }
@@ -193,6 +227,8 @@ public class EbayListingService {
             log.info("商品组{}已无在架SKU，删除旧组后重新创建", inventoryItemGroupKey);
             apiClient.deleteInventoryItemGroup(inventoryItemGroupKey);
             existingGroup = null;
+            droppedPublishedOffers.clear();
+            droppedSizeValues.clear();
         }
         // 单尺码也统一走商品组：先前单尺码直接发单品 listing，之后再补尺码时
         // eBay 会报 25704（SKU 已是单品 listing），同一货号就散成多个 listing。
@@ -232,6 +268,8 @@ public class EbayListingService {
         JSONObject groupPayload = inventoryGroupPayload(
                 variants, groupAspects, hostedImageUrls, existingGroup,
                 allGroupSkus, retainedSizeValues);
+        JSONObject activeGroupPayload = groupPayload;
+        boolean bridgeGroupUsed = false;
         boolean groupWriteDeferred = false;
         if (publishedGroupOffer == null) {
             createOrReplaceInventoryItemGroupWithRetry(
@@ -240,17 +278,31 @@ public class EbayListingService {
             try {
                 retryIdempotentWrite(() -> apiClient.createOrReplaceInventoryItemGroup(
                         inventoryItemGroupKey, groupPayload, first.getContentLanguage()),
-                        this::isDetachedInventoryFailure);
+                        e -> isDetachedInventoryFailure(e) || isMultiToSingleSkuFailure(e));
             } catch (EbayApiException e) {
-                if (!isDetachedInventoryFailure(e)) {
+                if (isMultiToSingleSkuFailure(e) && !droppedPublishedOffers.isEmpty()) {
+                    // 剔除库存为 0 的已发布历史 SKU 后，在新尺码发布前组内已发布 SKU 只剩 1 个，
+                    // eBay 拒绝把 Multi-SKU 刊登降级为单 SKU（25604）。先临时保留这些不撞码的
+                    // 历史 SKU 完成写组，等新尺码发布后再切回精简组。
+                    log.warn("商品组{}剔除0库存SKU后触发25604多变体降单品限制，临时保留历史SKU写组待新尺码发布后清理",
+                            inventoryItemGroupKey);
+                    activeGroupPayload = buildBridgeGroupPayload(
+                            variants, groupAspects, hostedImageUrls, existingGroup,
+                            allGroupSkus, retainedSizeValues,
+                            droppedPublishedOffers, droppedSizeValues);
+                    createOrReplaceInventoryItemGroupWithRetry(
+                            inventoryItemGroupKey, activeGroupPayload, first.getContentLanguage());
+                    bridgeGroupUsed = true;
+                } else if (isDetachedInventoryFailure(e)) {
+                    // 整组 offer 数量都被清零时 eBay 连商品组也拒绝写入（25004），
+                    // 先写回 offer 数量、整组重新发布后再补写。
+                    log.warn("商品组{}写入失败（listing尺码已全部脱离），稍后整组重新发布",
+                            inventoryItemGroupKey);
+                    groupWriteDeferred = true;
+                    detachedFailure = e;
+                } else {
                     throw e;
                 }
-                // 整组 offer 数量都被清零时 eBay 连商品组也拒绝写入（25004），
-                // 先写回 offer 数量、整组重新发布后再补写。
-                log.warn("商品组{}写入失败（listing尺码已全部脱离），稍后整组重新发布",
-                        inventoryItemGroupKey);
-                groupWriteDeferred = true;
-                detachedFailure = e;
             }
         }
 
@@ -288,7 +340,8 @@ public class EbayListingService {
                     updateOfferWithRetry(
                             offerId, offerPayload(variant), variant.getContentLanguage());
                 } catch (EbayApiException e) {
-                    if (!existing.published() || !isDetachedVariationFailure(e)) {
+                    if (!existing.published()
+                            || (!isDetachedVariationFailure(e) && !isVariationSpecificsMismatch(e))) {
                         throw e;
                     }
                     // 库存曾被清零的尺码会被 eBay 从 listing 上静默移除，offer 却仍是
@@ -307,49 +360,66 @@ public class EbayListingService {
             }
             offerIds.put(variant.getSku(), offerId);
         }
-        if (!detachedOffers.isEmpty() || !detachedItems.isEmpty() || groupWriteDeferred) {
-            reattachDetachedOffers(inventoryItemGroupKey, groupPayload, first,
-                    detachedItems, hostedImageUrls, detachedOffers, groupWriteDeferred,
-                    detachedFailure);
+
+        boolean pendingPublishedEarly = false;
+        if (bridgeGroupUsed && listingAlreadyPublished && !pendingOffers.isEmpty()) {
+            // 先把新尺码发布到在售刊登，让刊登具备 >=2 个有库存尺码后再切回精简组（去除 0 库存旧 SKU）。
+            try {
+                existingListingId = publishPendingOffers(
+                        inventoryItemGroupKey, activeGroupPayload, first, variants,
+                        hostedImageUrls, detachedItems, detachedOffers,
+                        pendingOffers, listingIds, existingListingId);
+            } catch (EbayApiException e) {
+                if (!isSingleSkuListingConflict(e)) {
+                    throw e;
+                }
+                existingListingId = republishAfterWithdrawingSingleListings(
+                        e, inventoryItemGroupKey, activeGroupPayload, first, offerIds, allGroupSkus.size());
+                listingIds.clear();
+            }
+            pendingPublishedEarly = true;
+            if (allGroupSkus.size() >= 2 && tryReplaceCleanGroup(
+                    inventoryItemGroupKey, groupPayload, first.getContentLanguage())) {
+                activeGroupPayload = groupPayload;
+                bridgeGroupUsed = false;
+            }
         }
 
-        try {
-            if (listingAlreadyPublished) {
-                for (PendingOffer pending : pendingOffers) {
-                    String listingId;
-                    try {
-                        listingId = apiClient.publishOffer(pending.offerId());
-                    } catch (EbayApiException e) {
-                        if (!isOfferNotAvailable(e)) {
-                            throw e;
-                        }
-                        // 已属于商品组的 offer 单独发布时 eBay 偶发报 25713，
-                        // 整组发布会把组里所有未发布的尺码一起挂到 listing 上。
-                        log.warn("商品组{}中的SKU {}单独发布报25713，改为整组发布",
-                                inventoryItemGroupKey, pending.sku());
-                        existingListingId = publishGroupWithRepair(
-                                inventoryItemGroupKey, groupPayload, first);
-                        for (PendingOffer rest : pendingOffers) {
-                            listingIds.remove(rest.sku());
-                        }
-                        break;
-                    }
-                    listingIds.put(pending.sku(), listingId);
-                    if (existingListingId == null) {
-                        existingListingId = listingId;
-                    }
+        if (!detachedOffers.isEmpty() || !detachedItems.isEmpty() || groupWriteDeferred) {
+            String reboundListingId = reattachDetachedOffers(inventoryItemGroupKey, activeGroupPayload, first,
+                    variants, detachedItems, hostedImageUrls, detachedOffers, groupWriteDeferred,
+                    detachedFailure, existingListingId);
+            if (reboundListingId != null && !reboundListingId.equals(existingListingId)) {
+                existingListingId = reboundListingId;
+                listingIds.clear();
+            }
+            if (bridgeGroupUsed && allGroupSkus.size() >= 2 && tryReplaceCleanGroup(
+                    inventoryItemGroupKey, groupPayload, first.getContentLanguage())) {
+                activeGroupPayload = groupPayload;
+                bridgeGroupUsed = false;
+            }
+        }
+
+        if (!pendingPublishedEarly) {
+            try {
+                if (listingAlreadyPublished) {
+                    existingListingId = publishPendingOffers(
+                            inventoryItemGroupKey, activeGroupPayload, first, variants,
+                            hostedImageUrls, detachedItems, detachedOffers,
+                            pendingOffers, listingIds, existingListingId);
+                } else {
+                    existingListingId = publishGroupWithMismatchRecovery(
+                            inventoryItemGroupKey, activeGroupPayload, first, variants,
+                            hostedImageUrls, detachedItems, detachedOffers, existingListingId);
                 }
-            } else {
-                existingListingId = publishGroupWithRepair(
-                        inventoryItemGroupKey, groupPayload, first);
+            } catch (EbayApiException e) {
+                if (!isSingleSkuListingConflict(e)) {
+                    throw e;
+                }
+                existingListingId = republishAfterWithdrawingSingleListings(
+                        e, inventoryItemGroupKey, activeGroupPayload, first, offerIds, allGroupSkus.size());
+                listingIds.clear();
             }
-        } catch (EbayApiException e) {
-            if (!isSingleSkuListingConflict(e)) {
-                throw e;
-            }
-            existingListingId = republishAfterWithdrawingSingleListings(
-                    e, inventoryItemGroupKey, groupPayload, first, offerIds, allGroupSkus.size());
-            listingIds.clear();
         }
 
         List<EbayListingResult> results = new ArrayList<>(variants.size());
@@ -461,19 +531,145 @@ public class EbayListingService {
                 && message.contains("Missing name in the variation specifics");
     }
 
+    private boolean isVariationSpecificsMismatch(EbayApiException error) {
+        String message = error.getMessage();
+        return message != null && message.contains("25013:")
+                && message.contains("Variation Specifics provided does not match");
+    }
+
+    private boolean isMultiToSingleSkuFailure(EbayApiException error) {
+        String message = error.getMessage();
+        return message != null && message.contains("25604:")
+                && message.contains("Multi-SKU to single SKU");
+    }
+
+    private boolean hasIncomingSizeInExistingVariation(List<EbayListingRequest> variants,
+                                                       ExistingVariation existingVariation,
+                                                       Set<String> alreadyMatchedSkus) {
+        if (existingVariation.values().isEmpty()) {
+            return false;
+        }
+        Set<String> existingValues = new LinkedHashSet<>(existingVariation.values());
+        for (EbayListingRequest variant : variants) {
+            if (alreadyMatchedSkus.contains(variant.getSku())) {
+                continue;
+            }
+            List<String> value = effectiveAspects(variant).get(existingVariation.name());
+            if (value != null && value.size() == 1 && existingValues.contains(value.getFirst())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private JSONObject buildBridgeGroupPayload(List<EbayListingRequest> variants,
+                                               GroupAspects groupAspects,
+                                               List<String> hostedImageUrls,
+                                               JSONObject existingGroup,
+                                               Set<String> allGroupSkus,
+                                               Map<String, String> retainedSizeValues,
+                                               Map<String, OfferSnapshot> droppedPublishedOffers,
+                                               Map<String, String> droppedSizeValues) {
+        Set<String> bridgeSkus = new LinkedHashSet<>(allGroupSkus);
+        Map<String, String> bridgeSizeValues = new LinkedHashMap<>(retainedSizeValues);
+        Set<String> occupiedSizes = new LinkedHashSet<>(groupAspects.values());
+        retainedSizeValues.values().stream()
+                .filter(Objects::nonNull)
+                .forEach(occupiedSizes::add);
+        for (String sku : droppedPublishedOffers.keySet()) {
+            String sizeValue = droppedSizeValues.containsKey(sku)
+                    ? droppedSizeValues.get(sku)
+                    : inventoryItemSizeValue(sku, groupAspects.varyingName());
+            droppedSizeValues.put(sku, sizeValue);
+            if (sizeValue != null && occupiedSizes.contains(sizeValue)) {
+                continue;
+            }
+            bridgeSkus.add(sku);
+            bridgeSizeValues.put(sku, sizeValue);
+            if (sizeValue != null) {
+                occupiedSizes.add(sizeValue);
+            }
+        }
+        return inventoryGroupPayload(
+                variants, groupAspects, hostedImageUrls, existingGroup,
+                bridgeSkus, bridgeSizeValues);
+    }
+
+    private boolean tryReplaceCleanGroup(String inventoryItemGroupKey,
+                                         JSONObject cleanGroupPayload,
+                                         String contentLanguage) {
+        try {
+            apiClient.createOrReplaceInventoryItemGroup(
+                    inventoryItemGroupKey, cleanGroupPayload, contentLanguage);
+            return true;
+        } catch (EbayApiException e) {
+            if (isMultiToSingleSkuFailure(e)) {
+                log.warn("商品组{}切回精简组仍报25604，保留过渡组: {}",
+                        inventoryItemGroupKey, e.getMessage());
+                return false;
+            }
+            throw e;
+        }
+    }
+
+    private String publishPendingOffers(String inventoryItemGroupKey,
+                                        JSONObject groupPayload,
+                                        EbayListingRequest first,
+                                        List<EbayListingRequest> variants,
+                                        List<String> hostedImageUrls,
+                                        List<EbayListingRequest> detachedItems,
+                                        Map<String, EbayListingRequest> detachedOffers,
+                                        List<PendingOffer> pendingOffers,
+                                        Map<String, String> listingIds,
+                                        String existingListingId) {
+        for (PendingOffer pending : pendingOffers) {
+            String listingId;
+            try {
+                listingId = apiClient.publishOffer(pending.offerId());
+            } catch (EbayApiException e) {
+                if (!isOfferNotAvailable(e)) {
+                    throw e;
+                }
+                // 已属于商品组的 offer 单独发布时 eBay 偶发报 25713，
+                // 整组发布会把组里所有未发布的尺码一起挂到 listing 上。
+                log.warn("商品组{}中的SKU {}单独发布报25713，改为整组发布",
+                        inventoryItemGroupKey, pending.sku());
+                String republishedId = publishGroupWithMismatchRecovery(
+                        inventoryItemGroupKey, groupPayload, first, variants,
+                        hostedImageUrls, detachedItems, detachedOffers, existingListingId);
+                if (republishedId != null && !republishedId.equals(existingListingId)) {
+                    listingIds.clear();
+                } else {
+                    for (PendingOffer rest : pendingOffers) {
+                        listingIds.remove(rest.sku());
+                    }
+                }
+                return republishedId;
+            }
+            listingIds.put(pending.sku(), listingId);
+            if (existingListingId == null) {
+                existingListingId = listingId;
+            }
+        }
+        return existingListingId;
+    }
+
     /**
      * 把脱离 listing 的已发布尺码挂回去：eBay 只在整组发布时才会重新纳入库存
      * 已恢复的变体，所以所有 offer 数量写好后整组发布一次，再补一次 offer 更新
-     * 确认价格和数量都已落到 listing 上。
+     * 确认价格和数量都已落到 listing 上。若遇到脱钩重上架刊登导致的 25013 变体属性不匹配，
+     * 结束该旧刊登并用 Inventory API 重建新刊登，返回新刊登号。
      */
-    private void reattachDetachedOffers(String inventoryItemGroupKey,
-                                        JSONObject groupPayload,
-                                        EbayListingRequest first,
-                                        List<EbayListingRequest> detachedItems,
-                                        List<String> hostedImageUrls,
-                                        Map<String, EbayListingRequest> detachedOffers,
-                                        boolean groupWriteDeferred,
-                                        EbayApiException originalFailure) {
+    private String reattachDetachedOffers(String inventoryItemGroupKey,
+                                          JSONObject groupPayload,
+                                          EbayListingRequest first,
+                                          List<EbayListingRequest> variants,
+                                          List<EbayListingRequest> detachedItems,
+                                          List<String> hostedImageUrls,
+                                          Map<String, EbayListingRequest> detachedOffers,
+                                          boolean groupWriteDeferred,
+                                          EbayApiException originalFailure,
+                                          String existingListingId) {
         log.warn("商品组{}有{}个库存项、{}个offer已脱离listing，整组重新发布",
                 inventoryItemGroupKey, detachedItems.size(), detachedOffers.size());
         if (groupWriteDeferred && tryWriteGroupBeforeRepublish(
@@ -482,7 +678,17 @@ public class EbayListingService {
             // 过期的组（尺码值和组内 SKU 对不上）发布而报 25013。
             groupWriteDeferred = false;
         }
-        publishGroupWithRepair(inventoryItemGroupKey, groupPayload, first);
+        String publishedListingId;
+        try {
+            publishedListingId = publishGroupWithRepair(inventoryItemGroupKey, groupPayload, first);
+        } catch (EbayApiException e) {
+            if (!isVariationSpecificsMismatch(e)) {
+                throw e;
+            }
+            return recoverFromVariationSpecificsMismatch(
+                    e, inventoryItemGroupKey, groupPayload, first, variants,
+                    hostedImageUrls, detachedItems, detachedOffers, existingListingId);
+        }
         if (groupWriteDeferred) {
             createOrReplaceInventoryItemGroupWithRetry(
                     inventoryItemGroupKey, groupPayload, first.getContentLanguage());
@@ -501,7 +707,9 @@ public class EbayListingService {
         }
         if (groupWriteDeferred) {
             // 商品组的最新内容（新尺码、图片等）要再发布一次才会落到 listing 上。
-            publishGroupWithRepair(inventoryItemGroupKey, groupPayload, first);
+            publishedListingId = publishGroupWithMismatchRecovery(
+                    inventoryItemGroupKey, groupPayload, first, variants,
+                    hostedImageUrls, detachedItems, detachedOffers, existingListingId);
         }
         for (Map.Entry<String, EbayListingRequest> entry : detachedOffers.entrySet()) {
             EbayListingRequest variant = entry.getValue();
@@ -518,6 +726,122 @@ public class EbayListingService {
                 log.warn("商品组{}中的SKU {}重新发布后更新offer仍报25013，按已发布处理: {}",
                         inventoryItemGroupKey, variant.getSku(), e.getMessage());
             }
+        }
+        return firstNonBlank(publishedListingId, existingListingId);
+    }
+
+    private String publishGroupWithMismatchRecovery(String inventoryItemGroupKey,
+                                                    JSONObject groupPayload,
+                                                    EbayListingRequest first,
+                                                    List<EbayListingRequest> variants,
+                                                    List<String> hostedImageUrls,
+                                                    List<EbayListingRequest> detachedItems,
+                                                    Map<String, EbayListingRequest> detachedOffers,
+                                                    String existingListingId) {
+        try {
+            return publishGroupWithRepair(inventoryItemGroupKey, groupPayload, first);
+        } catch (EbayApiException e) {
+            if (!isVariationSpecificsMismatch(e)) {
+                throw e;
+            }
+            return recoverFromVariationSpecificsMismatch(
+                    e, inventoryItemGroupKey, groupPayload, first, variants,
+                    hostedImageUrls, detachedItems, detachedOffers, existingListingId);
+        }
+    }
+
+    /**
+     * 处理 25013「Variation Specifics provided does not match」：
+     * 常见于旧刊登曾被 RelistFixedPriceItem 重新上架并与 Inventory offer 脱钩，但 eBay 后台
+     * 仍把同一个 inventoryItemGroupKey 关联到那条旧刊登，导致整组发布试图合并进旧刊登时变体属性冲突。
+     * 仅在确认冲突刊登属于 RelistFixedPriceItem 产生的脱钩刊登（或全部尺码库存为 0 / 已结束）时，
+     * 才结束旧刊登并重建干净的商品组发布；非重上架且仍有货的在售刊登绝不自动下架。
+     */
+    private String recoverFromVariationSpecificsMismatch(EbayApiException originalError,
+                                                         String inventoryItemGroupKey,
+                                                         JSONObject groupPayload,
+                                                         EbayListingRequest first,
+                                                         List<EbayListingRequest> variants,
+                                                         List<String> hostedImageUrls,
+                                                         List<EbayListingRequest> detachedItems,
+                                                         Map<String, EbayListingRequest> detachedOffers,
+                                                         String existingListingId) {
+        if (tradingClient == null) {
+            throw originalError;
+        }
+        String conflictListingId = existingListingId;
+        if (conflictListingId == null || conflictListingId.isBlank()) {
+            for (EbayListingRequest variant : variants) {
+                OfferSnapshot snapshot = findOffer(variant.getSku(), first.getMarketplaceId());
+                if (snapshot != null && snapshot.listingId() != null && !snapshot.listingId().isBlank()) {
+                    conflictListingId = snapshot.listingId();
+                    break;
+                }
+            }
+        }
+        if (conflictListingId == null || conflictListingId.isBlank()) {
+            throw originalError;
+        }
+        EbayTradingApiClient.SellerListing live;
+        try {
+            live = tradingClient.getItem(conflictListingId);
+        } catch (EbayQuotaExceededException quota) {
+            throw quota;
+        } catch (RuntimeException ex) {
+            log.warn("商品组{}发生25013变体冲突，读取冲突刊登{}失败，保留原错误: {}",
+                    inventoryItemGroupKey, conflictListingId, ex.getMessage());
+            throw originalError;
+        }
+        boolean alreadyEnded = live == null || !live.active();
+        boolean relisted = live != null && live.relistParentId() != null && !live.relistParentId().isBlank();
+        boolean allOutOfStock = live != null && !live.variations().isEmpty()
+                && live.variations().stream().allMatch(v -> v.available() <= 0);
+        if (!alreadyEnded && !relisted && !allOutOfStock) {
+            log.warn("商品组{}冲突刊登{}非重上架产生且仍有库存，不自动下架",
+                    inventoryItemGroupKey, conflictListingId);
+            throw originalError;
+        }
+        if (!alreadyEnded) {
+            log.warn("商品组{}整组发布遇25013变体冲突，冲突刊登{}为{}，结束旧刊登后重建发布",
+                    inventoryItemGroupKey, conflictListingId,
+                    relisted ? "RelistFixedPriceItem重上架刊登(parent=" + live.relistParentId() + ")" : "全0库存刊登");
+            List<EbayTradingApiClient.EndItemResult> endResults = tradingClient.endItems(List.of(conflictListingId));
+            EbayTradingApiClient.EndItemResult endResult = endResults.isEmpty() ? null : endResults.getFirst();
+            if (endResult == null || (!endResult.ended() && !endResult.alreadyEnded())) {
+                log.warn("商品组{}结束冲突刊登{}失败: {}",
+                        inventoryItemGroupKey, conflictListingId,
+                        endResult == null ? "无返回" : endResult.error());
+                throw originalError;
+            }
+            retrySleeper.accept(1000L);
+        } else {
+            log.warn("商品组{}整组发布遇25013变体冲突，冲突刊登{}已结束，重建商品组后重新发布",
+                    inventoryItemGroupKey, conflictListingId);
+        }
+        try {
+            apiClient.deleteInventoryItemGroup(inventoryItemGroupKey);
+        } catch (EbayApiException deleteErr) {
+            if (deleteErr.getMessage() == null || !deleteErr.getMessage().contains("HTTP 404")) {
+                throw deleteErr;
+            }
+        }
+        for (EbayListingRequest variant : detachedItems) {
+            createOrReplaceInventoryItemWithRetry(variant, hostedImageUrls);
+        }
+        createOrReplaceInventoryItemGroupWithRetry(
+                inventoryItemGroupKey, groupPayload, first.getContentLanguage());
+        for (Map.Entry<String, EbayListingRequest> entry : detachedOffers.entrySet()) {
+            EbayListingRequest variant = entry.getValue();
+            updateOfferWithRetry(entry.getKey(), offerPayload(variant), variant.getContentLanguage());
+        }
+        try {
+            return publishGroupWithRepair(inventoryItemGroupKey, groupPayload, first);
+        } catch (EbayApiException retryErr) {
+            if (!isRetryablePublishFailure(retryErr) && !isVariationSpecificsMismatch(retryErr)) {
+                throw retryErr;
+            }
+            retrySleeper.accept(1500L);
+            return publishGroupWithRepair(inventoryItemGroupKey, groupPayload, first);
         }
     }
 
@@ -556,11 +880,15 @@ public class EbayListingService {
 
     private boolean isDetachedInventoryFailure(EbayApiException error) {
         String message = error.getMessage();
+        if (message == null || isMultiToSingleSkuFailure(error)) {
+            return false;
+        }
         // 25004：整组 offer 数量都被清零，eBay 拒绝写库存项，同样需要先把 offer
         // 数量写回再整组重新发布。
-        return message != null && (message.contains("25604:")
+        return message.contains("25604:")
                 || message.contains("25004:")
-                || isDetachedVariationFailure(error));
+                || isDetachedVariationFailure(error)
+                || isVariationSpecificsMismatch(error);
     }
 
     private String conflictingSku(EbayApiException error) {

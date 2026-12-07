@@ -1,6 +1,7 @@
 package cn.ken.shoes.service;
 
 import cn.ken.shoes.client.EbaySellApiClient;
+import cn.ken.shoes.client.EbayTradingApiClient;
 import cn.ken.shoes.client.EbayPictureApiClient;
 import cn.ken.shoes.client.EbayApiException;
 import cn.ken.shoes.config.EbayProperties;
@@ -36,6 +37,8 @@ class EbayListingServiceTest {
 
     private EbaySellApiClient apiClient;
     private EbayPictureApiClient pictureApiClient;
+    private EbayProperties properties;
+    private EbayPictureService pictureService;
     private EbayListingService service;
 
     @BeforeEach
@@ -47,10 +50,11 @@ class EbayListingServiceTest {
                 org.mockito.ArgumentMatchers.anyString()))
                 .thenReturn(Optional.of(
                         "https://i.ebayimg.com/images/g/test/s-l1600.jpg"));
-        EbayProperties properties = new EbayProperties();
+        properties = new EbayProperties();
         properties.setEnvironment("sandbox");
+        pictureService = new EbayPictureService(pictureApiClient);
         service = new EbayListingService(
-                apiClient, properties, new EbayPictureService(pictureApiClient), ignored -> {
+                apiClient, properties, pictureService, ignored -> {
                 });
         when(apiClient.getOffersBySku(anyString())).thenReturn(List.of());
         when(apiClient.getInventoryItemGroup(anyString())).thenReturn(Optional.empty());
@@ -1469,5 +1473,284 @@ class EbayListingServiceTest {
         assertThat(service.replaceGroupImages("MISSING",
                 List.of("https://images.stockx.com/new.jpg"), "en-US")).isEqualTo(-1);
         verify(pictureApiClient, never()).uploadExternalPicture(anyString(), anyString());
+    }
+
+    @Test
+    void reusesZeroStockPublishedSkuWhenIncomingEuSizeMatchesItsUsSize() {
+        // 1203A739-021 场景：组里已有在架 USM10 (qty=1) 与已清零 USM75 (qty=0, US 7.5)，
+        // 本次提交 EU40.5 (US 7.5) 和 EU45 (US 11)：应直接复用 USM75 恢复库存，
+        // 而不是新建 EU405 触发 25604/25013 Duplicate name-value combination。
+        EbayListingRequest eu405 = listingRequest();
+        eu405.setSku("shoe-sku-eu-405");
+        eu405.setQuantity(1);
+        eu405.setAspects(new LinkedHashMap<>(eu405.getAspects()));
+        eu405.getAspects().put("US Shoe Size", List.of("7.5"));
+
+        EbayListingRequest eu45 = listingRequest();
+        eu45.setSku("shoe-sku-eu-45");
+        eu45.setQuantity(1);
+        eu45.setAspects(new LinkedHashMap<>(eu45.getAspects()));
+        eu45.getAspects().put("US Shoe Size", List.of("11"));
+
+        when(apiClient.getInventoryItemGroup("group-style-1"))
+                .thenReturn(Optional.of(inventoryGroup(
+                        List.of("shoe-sku-usm-10", "shoe-sku-usm-75"), List.of("7.5", "10"))));
+        when(apiClient.getOffersBySku("shoe-sku-usm-10"))
+                .thenReturn(List.of(publishedOffer("offer-10", "shoe-sku-usm-10", "listing-group-456")
+                        .fluentPut("availableQuantity", 1)));
+        when(apiClient.getOffersBySku("shoe-sku-usm-75"))
+                .thenReturn(List.of(publishedOffer("offer-75", "shoe-sku-usm-75", "listing-group-456")
+                        .fluentPut("availableQuantity", 0)));
+        when(apiClient.getInventoryItem("shoe-sku-usm-10"))
+                .thenReturn(Optional.of(inventoryItemWithSize("10")));
+        when(apiClient.getInventoryItem("shoe-sku-usm-75"))
+                .thenReturn(Optional.of(inventoryItemWithSize("7.5")));
+        when(apiClient.createOffer(
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("en-US")))
+                .thenReturn("offer-eu-45");
+        when(apiClient.publishOffer("offer-eu-45")).thenReturn("listing-group-456");
+
+        List<EbayListingResult> results = service.publishGroup("group-style-1", List.of(eu405, eu45));
+
+        ArgumentCaptor<JSONObject> groupPayload = ArgumentCaptor.forClass(JSONObject.class);
+        verify(apiClient).createOrReplaceInventoryItemGroup(
+                org.mockito.ArgumentMatchers.eq("group-style-1"), groupPayload.capture(),
+                org.mockito.ArgumentMatchers.eq("en-US"));
+        assertThat(groupPayload.getValue().getJSONArray("variantSKUs"))
+                .containsExactly("shoe-sku-usm-75", "shoe-sku-usm-10", "shoe-sku-eu-45");
+        assertThat(groupPayload.getValue().getJSONObject("variesBy")
+                .getJSONArray("specifications").getJSONObject(0).getJSONArray("values"))
+                .containsExactly("7.5", "10", "11");
+        verify(apiClient).updateOffer(
+                org.mockito.ArgumentMatchers.eq("offer-75"),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("en-US"));
+        verify(apiClient, never()).createOrReplaceInventoryItem(
+                org.mockito.ArgumentMatchers.eq("shoe-sku-eu-405"),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyString());
+        assertThat(results).extracting(EbayListingResult::getSku)
+                .containsExactly("shoe-sku-usm-75", "shoe-sku-eu-45");
+    }
+
+    @Test
+    void bridgesMultiToSingleSku25604ByKeepingDroppedZeroStockSkuUntilNewOfferPublishes() {
+        // 553558-045 场景：组里有 USM8 (qty=1)、EU42.5 (qty=0, 本次补回)、EU46 (qty=0, 不在本次请求)。
+        // 首次精简写组移除 EU46 时 eBay 报 25604 Converting active listing from Multi-SKU to single SKU；
+        // 应先保留 EU46 写过渡组，发布新尺码 EU40 后切回精简组，再重挂脱离的 EU42.5。
+        EbayListingRequest eu40 = listingRequest();
+        eu40.setSku("shoe-sku-eu-40");
+        eu40.setQuantity(1);
+        eu40.setAspects(new LinkedHashMap<>(eu40.getAspects()));
+        eu40.getAspects().put("US Shoe Size", List.of("7"));
+
+        EbayListingRequest eu425 = listingRequest();
+        eu425.setSku("shoe-sku-eu-425");
+        eu425.setQuantity(1);
+        eu425.setAspects(new LinkedHashMap<>(eu425.getAspects()));
+        eu425.getAspects().put("US Shoe Size", List.of("9"));
+
+        when(apiClient.getInventoryItemGroup("group-style-1"))
+                .thenReturn(Optional.of(inventoryGroup(
+                        List.of("shoe-sku-usm-8", "shoe-sku-eu-425", "shoe-sku-eu-46"),
+                        List.of("8", "9", "12"))));
+        when(apiClient.getOffersBySku("shoe-sku-usm-8"))
+                .thenReturn(List.of(publishedOffer("offer-8", "shoe-sku-usm-8", "listing-group-456")
+                        .fluentPut("availableQuantity", 1)));
+        when(apiClient.getOffersBySku("shoe-sku-eu-46"))
+                .thenReturn(List.of(publishedOffer("offer-46", "shoe-sku-eu-46", "listing-group-456")
+                        .fluentPut("availableQuantity", 0)));
+        when(apiClient.getOffersBySku("shoe-sku-eu-425"))
+                .thenReturn(List.of(publishedOffer("offer-425", "shoe-sku-eu-425", "listing-group-456")
+                        .fluentPut("availableQuantity", 0)));
+        when(apiClient.getInventoryItem("shoe-sku-usm-8"))
+                .thenReturn(Optional.of(inventoryItemWithSize("8")));
+        when(apiClient.getInventoryItem("shoe-sku-eu-46"))
+                .thenReturn(Optional.of(inventoryItemWithSize("12")));
+
+        doThrow(new EbayApiException("eBay API request failed (HTTP 400): 25604: Input error. "
+                + "Converting active listing from Multi-SKU to single SKU is not allowed."))
+                .doNothing()
+                .doNothing()
+                .when(apiClient).createOrReplaceInventoryItemGroup(
+                        org.mockito.ArgumentMatchers.eq("group-style-1"),
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("en-US"));
+
+        when(apiClient.createOffer(
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("en-US")))
+                .thenReturn("offer-40");
+        doThrow(new EbayApiException("eBay API request failed (HTTP 400): 25013: Invalid data in the "
+                + "Inventory Item Group. Missing name in the variation specifics."))
+                .doNothing()
+                .when(apiClient).updateOffer(
+                        org.mockito.ArgumentMatchers.eq("offer-425"),
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("en-US"));
+        when(apiClient.publishOffer("offer-40")).thenReturn("listing-group-456");
+        when(apiClient.publishOfferByInventoryItemGroup("group-style-1", "EBAY_US"))
+                .thenReturn("listing-group-456");
+
+        List<EbayListingResult> results = service.publishGroup("group-style-1", List.of(eu40, eu425));
+
+        ArgumentCaptor<JSONObject> groupPayloads = ArgumentCaptor.forClass(JSONObject.class);
+        verify(apiClient, times(3)).createOrReplaceInventoryItemGroup(
+                org.mockito.ArgumentMatchers.eq("group-style-1"), groupPayloads.capture(),
+                org.mockito.ArgumentMatchers.eq("en-US"));
+        // 第 1 次精简写组（被 25604 拒绝）
+        assertThat(groupPayloads.getAllValues().get(0).getJSONArray("variantSKUs"))
+                .containsExactly("shoe-sku-eu-40", "shoe-sku-usm-8", "shoe-sku-eu-425");
+        // 第 2 次过渡写组（临时保留 EU46）
+        assertThat(groupPayloads.getAllValues().get(1).getJSONArray("variantSKUs"))
+                .containsExactly("shoe-sku-eu-40", "shoe-sku-usm-8", "shoe-sku-eu-425", "shoe-sku-eu-46");
+        // 第 3 次新尺码发布后切回精简组（去除 EU46）
+        assertThat(groupPayloads.getAllValues().get(2).getJSONArray("variantSKUs"))
+                .containsExactly("shoe-sku-eu-40", "shoe-sku-usm-8", "shoe-sku-eu-425");
+        InOrder order = inOrder(apiClient);
+        order.verify(apiClient).publishOffer("offer-40");
+        order.verify(apiClient).createOrReplaceInventoryItemGroup(
+                org.mockito.ArgumentMatchers.eq("group-style-1"),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("en-US"));
+        order.verify(apiClient).publishOfferByInventoryItemGroup("group-style-1", "EBAY_US");
+        assertThat(results).extracting(EbayListingResult::getListingId)
+                .containsOnly("listing-group-456");
+    }
+
+    @Test
+    void recoversFrom25013VariationMismatchByEndingRelistedDecoupledListing() {
+        // FZ5897 / A11438C 首次上架场景：旧组无在架 offer，删组重建后 publishOfferByInventoryItemGroup
+        // 撞上 RelistFixedPriceItem 产生的脱钩在售刊登而报 25013 Variation Specifics mismatch，
+        // eBay 同时把新 offer 半绑定到该旧刊登号。应核实 relistParentId 后结束旧刊登并重建发布。
+        EbayTradingApiClient tradingClient = mock(EbayTradingApiClient.class);
+        EbayListingService svcWithTrading = new EbayListingService(
+                apiClient, properties, pictureService, tradingClient, millis -> {});
+
+        EbayListingRequest eu42 = listingRequest();
+        eu42.setSku("shoe-sku-eu-42");
+        eu42.setAspects(new LinkedHashMap<>(eu42.getAspects()));
+        eu42.getAspects().put("US Shoe Size", List.of("8.5"));
+
+        when(apiClient.getInventoryItemGroup("group-style-1")).thenReturn(Optional.empty());
+        // 首次查询无 offer；25013 后再查，发现 eBay 已把 offer 半绑定到旧重上架刊登 407416909975
+        when(apiClient.getOffersBySku("shoe-sku-eu-42"))
+                .thenReturn(List.of())
+                .thenReturn(List.of(publishedOffer("offer-eu-42", "shoe-sku-eu-42", "407416909975")));
+        when(apiClient.createOffer(
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("en-US")))
+                .thenReturn("offer-eu-42");
+        when(apiClient.publishOfferByInventoryItemGroup("group-style-1", "EBAY_US"))
+                .thenThrow(new EbayApiException("eBay API request failed (HTTP 400): 25013: Invalid data in the "
+                        + "Inventory Item Group. Variation Specifics provided does not match with the variation "
+                        + "specifics of the variations on the item."))
+                .thenReturn("407500000001");
+        when(tradingClient.getItem("407416909975")).thenReturn(
+                new EbayTradingApiClient.SellerListing(
+                        "407416909975", "T", null, "Active", null, null, null, 0,
+                        null, null, "FixedPriceItem", "407268875435", null, null, "CN",
+                        List.of(new EbayTradingApiClient.ListingVariation("old-sku", "8",
+                                new BigDecimal("200"), 1, 0))));
+        when(tradingClient.endItems(List.of("407416909975"))).thenReturn(
+                List.of(new EbayTradingApiClient.EndItemResult("407416909975", true, false, null)));
+
+        List<EbayListingResult> results = svcWithTrading.publishGroup("group-style-1", List.of(eu42));
+
+        InOrder order = inOrder(apiClient, tradingClient);
+        order.verify(apiClient).publishOfferByInventoryItemGroup("group-style-1", "EBAY_US");
+        order.verify(tradingClient).getItem("407416909975");
+        order.verify(tradingClient).endItems(List.of("407416909975"));
+        order.verify(apiClient).deleteInventoryItemGroup("group-style-1");
+        order.verify(apiClient).createOrReplaceInventoryItemGroup(
+                org.mockito.ArgumentMatchers.eq("group-style-1"),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("en-US"));
+        order.verify(apiClient).publishOfferByInventoryItemGroup("group-style-1", "EBAY_US");
+        assertThat(results).singleElement().satisfies(r -> {
+            assertThat(r.getSku()).isEqualTo("shoe-sku-eu-42");
+            assertThat(r.getListingId()).isEqualTo("407500000001");
+        });
+    }
+
+    @Test
+    void recoversFrom25013VariationMismatchOnRerunWhenZombieOffersPointToRelistedListing() {
+        // 181 个已半绑定货号的重跑场景：offer 已是 PUBLISHED 指向旧重上架刊登 407416908172，
+        // updateOffer 报 25013 Variation Specifics mismatch -> 进入整组重挂 -> 结束旧刊登并重建发布，
+        // 所有结果必须返回新刊登号而非旧刊登号。
+        EbayTradingApiClient tradingClient = mock(EbayTradingApiClient.class);
+        EbayListingService svcWithTrading = new EbayListingService(
+                apiClient, properties, pictureService, tradingClient, millis -> {});
+
+        EbayListingRequest eu37 = listingRequest();
+        eu37.setSku("shoe-sku-eu-37");
+        eu37.setAspects(new LinkedHashMap<>(eu37.getAspects()));
+        eu37.getAspects().put("US Shoe Size", List.of("5"));
+
+        EbayListingRequest eu38 = listingRequest();
+        eu38.setSku("shoe-sku-eu-38");
+        eu38.setAspects(new LinkedHashMap<>(eu38.getAspects()));
+        eu38.getAspects().put("US Shoe Size", List.of("5.5"));
+
+        when(apiClient.getInventoryItemGroup("group-style-1"))
+                .thenReturn(Optional.of(inventoryGroup(
+                        List.of("shoe-sku-eu-37", "shoe-sku-eu-38"), List.of("5", "5.5"))));
+        when(apiClient.getOffersBySku("shoe-sku-eu-37"))
+                .thenReturn(List.of(publishedOffer("offer-37", "shoe-sku-eu-37", "407416908172")));
+        when(apiClient.getOffersBySku("shoe-sku-eu-38"))
+                .thenReturn(List.of(publishedOffer("offer-38", "shoe-sku-eu-38", "407416908172")));
+        EbayApiException mismatch = new EbayApiException("eBay API request failed (HTTP 400): 25013: Invalid data "
+                + "in the Inventory Item Group. Variation Specifics provided does not match with the variation "
+                + "specifics of the variations on the item.");
+        doThrow(mismatch).doNothing().when(apiClient).updateOffer(
+                org.mockito.ArgumentMatchers.eq("offer-37"),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("en-US"));
+        when(apiClient.publishOfferByInventoryItemGroup("group-style-1", "EBAY_US"))
+                .thenThrow(mismatch)
+                .thenReturn("407500000002");
+        when(tradingClient.getItem("407416908172")).thenReturn(
+                new EbayTradingApiClient.SellerListing(
+                        "407416908172", "T", null, "Active", null, null, null, 0,
+                        null, null, "FixedPriceItem", "407197145811", null, null, "CN",
+                        List.of(new EbayTradingApiClient.ListingVariation("old-sku", "8",
+                                new BigDecimal("200"), 1, 0))));
+        when(tradingClient.endItems(List.of("407416908172"))).thenReturn(
+                List.of(new EbayTradingApiClient.EndItemResult("407416908172", true, false, null)));
+
+        List<EbayListingResult> results = svcWithTrading.publishGroup("group-style-1", List.of(eu37, eu38));
+
+        verify(tradingClient).endItems(List.of("407416908172"));
+        assertThat(results).extracting(EbayListingResult::getListingId)
+                .containsOnly("407500000002");
+    }
+
+    @Test
+    void doesNotEndHealthyNonRelistedListingWithStockOn25013VariationMismatch() {
+        // 安全护栏：冲突刊登不是 RelistFixedPriceItem 产生且仍有在售库存时，绝不自动下架。
+        EbayTradingApiClient tradingClient = mock(EbayTradingApiClient.class);
+        EbayListingService svcWithTrading = new EbayListingService(
+                apiClient, properties, pictureService, tradingClient, millis -> {});
+
+        EbayListingRequest eu42 = listingRequest();
+        eu42.setSku("shoe-sku-eu-42");
+        eu42.setAspects(new LinkedHashMap<>(eu42.getAspects()));
+        eu42.getAspects().put("US Shoe Size", List.of("8.5"));
+
+        when(apiClient.getInventoryItemGroup("group-style-1")).thenReturn(Optional.empty());
+        when(apiClient.getOffersBySku("shoe-sku-eu-42"))
+                .thenReturn(List.of())
+                .thenReturn(List.of(publishedOffer("offer-eu-42", "shoe-sku-eu-42", "407999999999")));
+        when(apiClient.createOffer(
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("en-US")))
+                .thenReturn("offer-eu-42");
+        when(apiClient.publishOfferByInventoryItemGroup("group-style-1", "EBAY_US"))
+                .thenThrow(new EbayApiException("eBay API request failed (HTTP 400): 25013: Invalid data in the "
+                        + "Inventory Item Group. Variation Specifics provided does not match with the variation "
+                        + "specifics of the variations on the item."));
+        when(tradingClient.getItem("407999999999")).thenReturn(
+                new EbayTradingApiClient.SellerListing(
+                        "407999999999", "T", null, "Active", null, null, null, 0,
+                        null, null, "FixedPriceItem", null, null, null, "CN",
+                        List.of(new EbayTradingApiClient.ListingVariation("live-sku", "9",
+                                new BigDecimal("200"), 2, 0))));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        svcWithTrading.publishGroup("group-style-1", List.of(eu42)))
+                .isInstanceOf(EbayApiException.class)
+                .hasMessageContaining("25013");
+
+        verify(tradingClient, never()).endItems(org.mockito.ArgumentMatchers.anyList());
     }
 }
