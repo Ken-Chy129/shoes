@@ -122,10 +122,29 @@ public class EbayProfitPriceService {
     private final ExecutorService updateExecutor = Executors.newVirtualThreadPerTaskExecutor();
     private final EbayRepricingRecovery recovery;
     /**
-     * 发现过 offer 与刊登价格脱钩的 SKU。脱钩后 offer 改价永远不会再同步到刊登，下次价格变化时快照和
-     * 刊登仍是一致的、看不出来，所以记住它们，之后每次改价都直接改刊登。服务重启后清空，再脱钩时重新发现。
+     * 本进程亲测确认 offer 与刊登脱钩的 SKU -> 对应 listingId。
+     * 仅在「无并发拆批的 Inventory API 写入返回成功、下一轮拉取线上价/库存却纹丝未动」时才加入，
+     * 避免历史脏快照或后台手动改价触发大量无谓的 Trading API 调用；换新刊登号后自动恢复走 Inventory API。
      */
-    private final Set<String> decoupledSkus = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final Map<String, String> decoupledListings = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 最近一次仅通过 Inventory API 写入的记录，待下一轮 GetSellerList 核实是否真正落到线上。 */
+    private final Map<String, PendingWrite> pendingWrites = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private record PendingWrite(String listingId, BigDecimal beforePrice, BigDecimal targetPrice,
+                                int beforeQuantity, Integer targetQuantity) {
+        boolean unchanged(EbayTradingApiClient.ActiveSku live) {
+            if (targetPrice != null && beforePrice != null && targetPrice.compareTo(beforePrice) != 0) {
+                return live.price() != null && live.price().compareTo(beforePrice) == 0;
+            }
+            if (targetPrice == null && targetQuantity != null && targetQuantity == 0 && beforeQuantity > 0) {
+                return live.availableQuantity() >= beforeQuantity;
+            }
+            if (targetQuantity != null && targetQuantity > 0 && beforeQuantity == 0) {
+                return live.availableQuantity() == 0;
+            }
+            return false;
+        }
+    }
 
     @Autowired
     public EbayProfitPriceService(TaskMapper taskMapper, TaskItemMapper taskItemMapper,
@@ -686,6 +705,9 @@ public class EbayProfitPriceService {
             if (!processed.add(dedupKey)) {
                 continue;
             }
+            if (!relisted) {
+                verifyPreviousWrite(current);
+            }
             String euSize = firstNonBlank(mapping.getEuSize(), euSizeFrom(mapping.getSize()));
             if ((!relisted && isBlank(mapping.getOfferId())) || isBlank(mapping.getStyleId()) || euSize == null) {
                 counters.skipped++;
@@ -785,10 +807,10 @@ public class EbayProfitPriceService {
         planned = planned.stream().filter(p -> !p.context().relisted()).toList();
         reviseRelistedCopies(taskId, round, relistedPlans, pricedListings, counters, cancelled);
 
-        List<List<Planned>> batches = partition(planned, EbaySellApiClient.BULK_PRICE_QUANTITY_LIMIT);
-        for (int i = 0; i < batches.size(); i += PARALLEL_BATCHES) {
+        List<List<List<Planned>>> waves = EbayBatchPlanner.planWaves(
+                planned, this::batchKey, EbaySellApiClient.BULK_PRICE_QUANTITY_LIMIT, PARALLEL_BATCHES);
+        for (List<List<Planned>> wave : waves) {
             ensureNotCancelled(cancelled);
-            List<List<Planned>> wave = batches.subList(i, Math.min(i + PARALLEL_BATCHES, batches.size()));
             List<Future<List<EbayRepricingRecovery.Resolution>>> futures = new ArrayList<>();
             for (List<Planned> batch : wave) {
                 List<EbayRepricingRecovery.Target> batchTargets = batch.stream().map(p ->
@@ -865,21 +887,55 @@ public class EbayProfitPriceService {
         return outcome;
     }
 
-    /** 映射快照记的是上次写进 offer 的价格；和刊登实际价格不同即为脱钩。 */
-    static boolean drifted(EbayListingDO mapping, BigDecimal livePrice) {
-        return mapping.getPrice() != null && livePrice != null && mapping.getPrice().compareTo(livePrice) != 0;
+    private String batchKey(Planned plan) {
+        String listingId = plan.context().live().listingId();
+        if (!isBlank(listingId)) {
+            return listingId.trim();
+        }
+        String region = plan.context().mapping().getRegion();
+        return plan.context().styleId() + "|" + (region == null ? "" : region.trim());
+    }
+
+    /**
+     * 用本轮 GetSellerList 拉到的实时线上数据，核实上一轮单靠 Inventory API 写入是否落到了刊登。
+     * 只有「上轮同 listing 写入返回成功，本轮线上价/库存仍停在改前原值」才确认为真脱钩。
+     */
+    private void verifyPreviousWrite(EbayTradingApiClient.ActiveSku live) {
+        if (isBlank(live.listingId()) || isBlank(live.sku())) {
+            return;
+        }
+        String sku = live.sku();
+        String listingId = live.listingId().trim();
+        String knownDecoupled = decoupledListings.get(sku);
+        if (knownDecoupled != null && !knownDecoupled.equals(listingId)) {
+            decoupledListings.remove(sku, knownDecoupled);
+        }
+        PendingWrite previous = pendingWrites.remove(sku);
+        if (previous != null && listingId.equals(previous.listingId()) && previous.unchanged(live)) {
+            decoupledListings.put(sku, listingId);
+        }
+    }
+
+    private void rememberPendingWrite(Planned plan, EbayRepricingRecovery.Resolution result) {
+        String listingId = plan.context().live().listingId();
+        String sku = plan.context().live().sku();
+        if (isBlank(listingId) || isBlank(sku)) {
+            return;
+        }
+        Integer targetQty = plan.decision().newQuantity();
+        if (targetQty == null && result.note() != null && result.note().contains("已补库存")) {
+            targetQty = EbayRepricingRecovery.RESTOCK_QUANTITY;
+        }
+        pendingWrites.put(sku, new PendingWrite(listingId.trim(), plan.context().live().price(),
+                plan.decision().newPrice(), plan.context().live().availableQuantity(), targetQty));
     }
 
     private boolean drifted(Planned plan) {
         if (isBlank(plan.context().live().listingId()) || isBlank(plan.context().live().sku())) {
             return false;
         }
-        String sku = plan.context().live().sku();
-        if (drifted(plan.context().mapping(), plan.context().live().price())) {
-            decoupledSkus.add(sku);
-            return true;
-        }
-        return decoupledSkus.contains(sku);
+        String listingId = plan.context().live().listingId().trim();
+        return listingId.equals(decoupledListings.get(plan.context().live().sku()));
     }
 
     private static Map<String, EbayRepricingRecovery.Resolution> byOfferId(
@@ -1141,6 +1197,13 @@ public class EbayProfitPriceService {
                 operateResult = label(decision.action()) + " " + detail
                         + (result.note() == null ? "" : "；" + result.note())
                         + (synced ? "；已同步刊登价" : "");
+                if (synced) {
+                    if (!isBlank(plan.context().live().sku())) {
+                        pendingWrites.remove(plan.context().live().sku());
+                    }
+                } else {
+                    rememberPendingWrite(plan, result);
+                }
                 rememberSnapshot(plan);
             }
             recordItem(taskId, round, plan, truncate(operateResult, 250));

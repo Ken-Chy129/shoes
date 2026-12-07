@@ -381,6 +381,42 @@ class EbayPriceSyncServiceTest {
         return captor.getValue();
     }
 
+    @Test
+    void keepsSameListingInSingleBulkBatchWithoutSplittingAt25Boundary() {
+        List<EbayListingDO> listings = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            EbayListingDO m = mapping();
+            m.setSku("L1-" + i);
+            m.setOfferId("offer-L1-" + i);
+            m.setListingId("L1");
+            listings.add(m);
+        }
+        for (int i = 0; i < 6; i++) {
+            EbayListingDO m = mapping();
+            m.setSku("L2-" + i);
+            m.setOfferId("offer-L2-" + i);
+            m.setListingId("L2");
+            listings.add(m);
+        }
+        when(ebayListingMapper.selectActive()).thenReturn(listings);
+        when(poisonClient.batchQueryPrice(anyList())).thenReturn(List.of(price("DD1391-100", 500)));
+        List<List<EbaySellApiClient.OfferPriceQuantity>> captured = java.util.Collections.synchronizedList(new ArrayList<>());
+        when(ebayClient.bulkUpdatePriceQuantity(anyList())).thenAnswer(invocation -> {
+            List<EbaySellApiClient.OfferPriceQuantity> updates = invocation.getArgument(0);
+            captured.add(List.copyOf(updates));
+            return updates.stream().map(u -> new EbaySellApiClient.OfferUpdateResult(
+                    u.sku(), u.offerId(), 200, null)).toList();
+        });
+
+        service.runSingleRound(1L, new BigDecimal("1.1"), new BigDecimal("250"), 1);
+
+        assertThat(captured).hasSize(2);
+        long l2Batches = captured.stream()
+                .filter(batch -> batch.stream().anyMatch(u -> u.sku().startsWith("L2-")))
+                .count();
+        assertThat(l2Batches).isEqualTo(1);
+    }
+
     private PoisonPriceDO price(String modelNo, int value) {
         PoisonPriceDO price = new PoisonPriceDO();
         price.setModelNo(modelNo);

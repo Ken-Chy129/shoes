@@ -750,7 +750,7 @@ public class EbayListingManageService {
             String result;
             String newItemId = null;
             try {
-                newItemId = own.isEmpty() ? null : republishSystemGroup(itemId, own.get(0));
+                newItemId = own.isEmpty() ? null : republishSystemGroup(itemId, own);
                 if (newItemId == null) {
                     newItemId = tradingClient.relistFixedPriceItem(itemId);
                 }
@@ -776,21 +776,118 @@ public class EbayListingManageService {
     }
 
     /**
-     * 系统刊登按商品组重新发布，offer 记录跟着恢复。发布出来的仍是原编号（说明还在售）
-     * 或发布失败时返回 null，交给 RelistFixedPriceItem。
+     * 系统刊登按商品组重新发布，offer 记录跟着恢复，不占 Trading API 额度也不会与 offer 脱钩。
+     * 遇到 25004（组内所有未发布 offer 库存均为 0）时，先批量把组内 offer 与库存项补成 1 再重试一次。
+     * 发布出来的仍是原编号（说明还在售）或发布失败时返回 null，交给 RelistFixedPriceItem。
      */
-    private String republishSystemGroup(String itemId, EbayListingDO mapping) {
+    private String republishSystemGroup(String itemId, List<EbayListingDO> own) {
+        EbayListingDO mapping = own.get(0);
         if (!notBlank(mapping.getStyleId())) {
             return null;
         }
+        String groupKey;
         try {
-            String groupKey = EbayListingFactory.inventoryGroupKey(mapping.getStyleId().trim(),
+            groupKey = EbayListingFactory.inventoryGroupKey(mapping.getStyleId().trim(),
                     EbayListingRegion.fromCode(mapping.getRegion()));
+        } catch (RuntimeException e) {
+            log.warn("eBay整组重新发布无法确定商品组，改用RelistFixedPriceItem, itemId:{}, {}", itemId, safeError(e));
+            return null;
+        }
+        try {
             String listingId = sellClient.publishOfferByInventoryItemGroup(groupKey,
                     properties.getDefaultMarketplaceId());
             return notBlank(listingId) && !listingId.equals(itemId) ? listingId : null;
         } catch (RuntimeException e) {
+            if (isZeroQuantityPublishFailure(e)) {
+                String retried = restockAndRepublish(itemId, groupKey, own);
+                if (retried != null) {
+                    return retried;
+                }
+            }
             log.warn("eBay整组重新发布失败，改用RelistFixedPriceItem, itemId:{}, {}", itemId, safeError(e));
+            return null;
+        }
+    }
+
+    private static boolean isZeroQuantityPublishFailure(RuntimeException error) {
+        String message = error == null ? null : error.getMessage();
+        return message != null && message.contains("25004");
+    }
+
+    /** 25004 整组无库存时先批量补库存 1（同步库存项与 offer 数量），再重试一次整组发布。 */
+    private String restockAndRepublish(String itemId, String groupKey, List<EbayListingDO> own) {
+        List<EbayListingDO> withOffer = own.stream()
+                .filter(m -> notBlank(m.getSku()) && notBlank(m.getOfferId()))
+                .toList();
+        if (withOffer.isEmpty()) {
+            return null;
+        }
+        List<EbayListingDO> positive = withOffer.stream()
+                .filter(m -> m.getQuantity() != null && m.getQuantity() > 0)
+                .toList();
+        List<EbayListingDO> candidates = positive.isEmpty() ? withOffer : positive;
+        List<String> restockedSkus = new ArrayList<>();
+        List<EbayListingDO> bulkFailed = new ArrayList<>();
+        int limit = EbaySellApiClient.BULK_PRICE_QUANTITY_LIMIT;
+        for (int from = 0; from < candidates.size(); from += limit) {
+            List<EbayListingDO> slice = candidates.subList(from, Math.min(from + limit, candidates.size()));
+            List<EbaySellApiClient.OfferPriceQuantity> batch = slice.stream()
+                    .map(m -> new EbaySellApiClient.OfferPriceQuantity(
+                            m.getSku(), m.getOfferId(), null, properties.getDefaultCurrency(), 1, true))
+                    .toList();
+            try {
+                Map<String, EbaySellApiClient.OfferUpdateResult> byOffer = new HashMap<>();
+                for (EbaySellApiClient.OfferUpdateResult result : sellClient.bulkUpdatePriceQuantity(batch)) {
+                    if (result != null && result.offerId() != null) {
+                        byOffer.putIfAbsent(result.offerId(), result);
+                    }
+                }
+                for (EbayListingDO candidate : slice) {
+                    EbaySellApiClient.OfferUpdateResult result = byOffer.get(candidate.getOfferId());
+                    if (result != null && result.success()) {
+                        restockedSkus.add(candidate.getSku());
+                    } else {
+                        bulkFailed.add(candidate);
+                    }
+                }
+            } catch (RuntimeException e) {
+                log.warn("eBay整组重上架批量补库存失败，改逐个补库存, itemId:{}, groupKey:{}, {}",
+                        itemId, groupKey, safeError(e));
+                bulkFailed.addAll(slice);
+            }
+        }
+        // 已撤下的 UNPUBLISHED offer 可能被 bulkUpdatePriceQuantity 拒绝，逐个用 Inventory API 更新库存项与 offer。
+        String contentLanguage = properties.getDefaultContentLanguage();
+        for (EbayListingDO candidate : bulkFailed) {
+            try {
+                sellClient.updateInventoryItemQuantity(candidate.getSku(), 1, contentLanguage);
+                sellClient.updateOfferQuantity(candidate.getOfferId(), 1, contentLanguage);
+                restockedSkus.add(candidate.getSku());
+            } catch (RuntimeException e) {
+                log.warn("eBay整组重上架逐个补库存失败, itemId:{}, sku:{}, {}", itemId, candidate.getSku(), safeError(e));
+            }
+        }
+        if (restockedSkus.isEmpty()) {
+            return null;
+        }
+        try {
+            String listingId = sellClient.publishOfferByInventoryItemGroup(groupKey,
+                    properties.getDefaultMarketplaceId());
+            if (notBlank(listingId) && !listingId.equals(itemId)) {
+                for (String sku : restockedSkus) {
+                    try {
+                        listingMapper.updatePriceAndQuantity(sku, null, 1);
+                    } catch (Exception e) {
+                        log.warn("eBay重上架补库存快照更新失败, sku:{}", sku, e);
+                    }
+                }
+                log.info("eBay整组重新发布25004补库存({})后重试成功, oldItemId:{}, newItemId:{}",
+                        restockedSkus.size(), itemId, listingId);
+                return listingId;
+            }
+            return null;
+        } catch (RuntimeException e) {
+            log.warn("eBay整组补库存后重新发布仍失败, itemId:{}, groupKey:{}, {}", itemId, groupKey, safeError(e));
             return null;
         }
     }

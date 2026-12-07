@@ -334,12 +334,38 @@ public class EbaySellApiClient {
         execute(request, Set.of(200, 204));
     }
 
+    /**
+     * 更新单个 offer（含 UNPUBLISHED 状态）的可售数量，保留其余政策与定价字段。
+     * PUT /offer/{offerId} 是整对象替换，因此先读取再去掉只读响应字段（offerId/status/listing）。
+     */
+    public void updateOfferQuantity(String offerId, int quantity, String contentLanguage) {
+        if (quantity < 0) {
+            throw new IllegalArgumentException("offer quantity cannot be negative");
+        }
+        JSONObject current = getOffer(offerId);
+        JSONObject payload = JSONObject.parseObject(current.toJSONString());
+        payload.remove("offerId");
+        payload.remove("status");
+        payload.remove("listing");
+        payload.put("availableQuantity", quantity);
+        updateOffer(offerId, payload, contentLanguage);
+    }
+
     /** bulkUpdatePriceQuantity 单次请求最多 25 个 offer。 */
     public static final int BULK_PRICE_QUANTITY_LIMIT = 25;
 
-    /** 单个 offer 的价格/库存改动；price 或 availableQuantity 为 null 表示不改该字段。 */
+    /**
+     * 单个 offer 的价格/库存改动；price 或 availableQuantity 为 null 表示不改该字段。
+     * syncInventoryQuantity 为 true 且 availableQuantity 非空时，同时更新库存项的
+     * shipToLocationAvailability.quantity（用于整组库存被清零后补库存再发布）。
+     */
     public record OfferPriceQuantity(String sku, String offerId, BigDecimal price,
-                                     String currency, Integer availableQuantity) {
+                                     String currency, Integer availableQuantity,
+                                     boolean syncInventoryQuantity) {
+        public OfferPriceQuantity(String sku, String offerId, BigDecimal price,
+                                  String currency, Integer availableQuantity) {
+            this(sku, offerId, price, currency, availableQuantity, false);
+        }
     }
 
     /** 单个 offer 的批量改价结果；error 为 null 表示成功。 */
@@ -381,9 +407,14 @@ public class EbaySellApiClient {
             }
             JSONArray offers = new JSONArray();
             offers.add(offer);
-            requests.add(new JSONObject(true)
-                    .fluentPut("sku", requireValue(update.sku(), "sku"))
-                    .fluentPut("offers", offers));
+            JSONObject item = new JSONObject(true)
+                    .fluentPut("sku", requireValue(update.sku(), "sku"));
+            if (update.syncInventoryQuantity() && update.availableQuantity() != null) {
+                item.put("shipToLocationAvailability", new JSONObject(true)
+                        .fluentPut("quantity", update.availableQuantity()));
+            }
+            item.put("offers", offers);
+            requests.add(item);
         }
         Request request = request(inventoryUrl("bulk_update_price_quantity"), null)
                 .post(jsonBody(new JSONObject(true).fluentPut("requests", requests)))

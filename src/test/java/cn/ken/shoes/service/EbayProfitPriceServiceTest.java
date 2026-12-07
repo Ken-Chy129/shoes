@@ -959,10 +959,9 @@ class EbayProfitPriceServiceTest {
     }
 
     @Test
-    void offerPriceDriftedFromListingAlsoRevisesListingDirectlyAndKeepsDoingSo() {
+    void confirmedDecoupledOfferRevisesListingDirectlyAndRecoversOnNewListingId() {
         EbayListingDO mapping = listing("SKU-A", "offer-A", "AAA-1", "HK");
         mapping.setListingId("L-MAIN");
-        // 快照记着上次写进 offer 的 130.85，买家看到的仍是 140.18：offer 和刊登已经脱钩
         mapping.setPrice(new BigDecimal("130.85"));
         when(listingMapper.selectActive()).thenReturn(List.of(mapping));
         when(marketingClient.getRunningAdRates()).thenReturn(Map.of());
@@ -974,23 +973,62 @@ class EbayProfitPriceServiceTest {
         });
         pages(List.of(sku("SKU-A", "L-MAIN", "140.18", 1)));
 
+        // 第 1 轮：即使历史快照与线上价不一致，也不盲目调 Trading API，先用 Inventory API 验证
         service.runSingleRound(7L, 1, new BigDecimal("100"), Map.of(), new AtomicBoolean());
+        verify(tradingClient, never()).reviseInventoryStatus(anyList());
 
+        // 第 2 轮：eBay 线上价仍停在 140.18（纹丝未动），实锤脱钩，改走 ReviseInventoryStatus 同步
+        service.runSingleRound(7L, 2, new BigDecimal("100"), Map.of(), new AtomicBoolean());
         ArgumentCaptor<List<EbaySellApiClient.OfferPriceQuantity>> offers = ArgumentCaptor.forClass(List.class);
-        verify(sellClient).bulkUpdatePriceQuantity(offers.capture());
+        verify(sellClient, times(2)).bulkUpdatePriceQuantity(offers.capture());
         ArgumentCaptor<List<EbayTradingApiClient.InventoryRevision>> revisions = ArgumentCaptor.forClass(List.class);
-        verify(tradingClient).reviseInventoryStatus(revisions.capture());
+        verify(tradingClient, times(1)).reviseInventoryStatus(revisions.capture());
         assertThat(revisions.getValue().getFirst().itemId()).isEqualTo("L-MAIN");
         assertThat(revisions.getValue().getFirst().sku()).isEqualTo("SKU-A");
-        assertThat(revisions.getValue().getFirst().price()).isEqualByComparingTo(offers.getValue().getFirst().price());
+        assertThat(revisions.getValue().getFirst().price())
+                .isEqualByComparingTo(offers.getAllValues().get(1).getFirst().price());
         ArgumentCaptor<TaskItemDO> items = ArgumentCaptor.forClass(TaskItemDO.class);
-        verify(taskItemMapper).insert(items.capture());
-        assertThat(items.getValue().getOperateResult()).contains("已同步刊登价");
+        verify(taskItemMapper, times(2)).insert(items.capture());
+        assertThat(items.getAllValues().get(1).getOperateResult()).contains("已同步刊登价");
 
-        // 下一轮快照已和刊登一致，但这个 SKU 已知脱钩，仍然直接改刊登
+        // 第 3 轮：同一 listingId 已知脱钩，哪怕快照与线上一致也继续同步
         mapping.setPrice(new BigDecimal("140.18"));
-        service.runSingleRound(7L, 2, new BigDecimal("100"), Map.of(), new AtomicBoolean());
+        service.runSingleRound(7L, 3, new BigDecimal("100"), Map.of(), new AtomicBoolean());
         verify(tradingClient, times(2)).reviseInventoryStatus(anyList());
+
+        // 第 4 轮：换成新 listingId（重新上架）后自动脱离脱钩集合，恢复只走 Inventory API
+        mapping.setListingId("L-NEW");
+        pages(List.of(sku("SKU-A", "L-NEW", "140.18", 1)));
+        service.runSingleRound(7L, 4, new BigDecimal("100"), Map.of(), new AtomicBoolean());
+        verify(tradingClient, times(2)).reviseInventoryStatus(anyList());
+    }
+
+    @Test
+    void staleSnapshotThatUpdatesSuccessfullyNeverCallsTradingApi() {
+        EbayListingDO mapping = listing("SKU-A", "offer-A", "AAA-1", "HK");
+        mapping.setListingId("L-MAIN");
+        // 模拟历史脏快照：快照是 130.85，线上是 140.18
+        mapping.setPrice(new BigDecimal("130.85"));
+        when(listingMapper.selectActive()).thenReturn(List.of(mapping));
+        when(marketingClient.getRunningAdRates()).thenReturn(Map.of());
+        when(poisonClient.batchQueryPrice(anyList())).thenReturn(List.of(poison("AAA-1", 500)));
+        java.util.concurrent.atomic.AtomicReference<BigDecimal> written = new java.util.concurrent.atomic.AtomicReference<>();
+        when(sellClient.bulkUpdatePriceQuantity(anyList())).thenAnswer(invocation -> {
+            List<EbaySellApiClient.OfferPriceQuantity> updates = invocation.getArgument(0);
+            written.set(updates.getFirst().price());
+            return updates.stream().map(u -> new EbaySellApiClient.OfferUpdateResult(u.sku(), u.offerId(), 200, null))
+                    .toList();
+        });
+        pages(List.of(sku("SKU-A", "L-MAIN", "140.18", 1)));
+
+        service.runSingleRound(7L, 1, new BigDecimal("100"), Map.of(), new AtomicBoolean());
+
+        // 第 2 轮：线上已变成第 1 轮写入的价格，说明并未脱钩，换成本再改价也不应触发 Trading API
+        when(poisonClient.batchQueryPrice(anyList())).thenReturn(List.of(poison("AAA-1", 480)));
+        pages(List.of(sku("SKU-A", "L-MAIN", written.get().toPlainString(), 1)));
+        service.runSingleRound(7L, 2, new BigDecimal("100"), Map.of(), new AtomicBoolean());
+
+        verify(tradingClient, never()).reviseInventoryStatus(anyList());
     }
 
     @Test
@@ -1010,12 +1048,56 @@ class EbayProfitPriceServiceTest {
                 .when(tradingClient).reviseInventoryStatus(anyList());
         pages(List.of(sku("SKU-A", "L-MAIN", "140.18", 1)));
 
+        // 第 1 轮写入后未生效 -> 第 2 轮确认脱钩并尝试同步刊登价，同步失败时不更新快照
         service.runSingleRound(7L, 1, new BigDecimal("100"), Map.of(), new AtomicBoolean());
+        org.mockito.Mockito.clearInvocations(listingMapper, taskItemMapper);
+
+        service.runSingleRound(7L, 2, new BigDecimal("100"), Map.of(), new AtomicBoolean());
 
         verify(listingMapper, never()).updatePriceAndQuantity(eq("SKU-A"), any(), any());
         ArgumentCaptor<TaskItemDO> items = ArgumentCaptor.forClass(TaskItemDO.class);
         verify(taskItemMapper).insert(items.capture());
         assertThat(items.getValue().getOperateResult()).startsWith("失败(刊登价同步");
+    }
+
+    @Test
+    void multiSizeListingIsNeverSplitAcrossConcurrentBulkBatches() {
+        List<EbayListingDO> mappings = new ArrayList<>();
+        List<EbayTradingApiClient.ActiveSku> liveSkus = new ArrayList<>();
+        // L1 有 20 个尺码，L2 有 6 个尺码：旧按 25 切会把 L2 拆成 5+1 并发覆盖，现在必须完整落在同一批
+        for (int i = 0; i < 20; i++) {
+            String sku = "L1-SKU-" + i;
+            EbayListingDO m = listing(sku, "offer-L1-" + i, "AAA-1", "HK");
+            m.setListingId("L1");
+            mappings.add(m);
+            liveSkus.add(sku(sku, "L1", "200.00", 1));
+        }
+        for (int i = 0; i < 6; i++) {
+            String sku = "L2-SKU-" + i;
+            EbayListingDO m = listing(sku, "offer-L2-" + i, "BBB-2", "HK");
+            m.setListingId("L2");
+            mappings.add(m);
+            liveSkus.add(sku(sku, "L2", "200.00", 1));
+        }
+        when(listingMapper.selectActive()).thenReturn(mappings);
+        when(marketingClient.getRunningAdRates()).thenReturn(Map.of());
+        when(poisonClient.batchQueryPrice(anyList())).thenReturn(List.of(poison("AAA-1", 500), poison("BBB-2", 500)));
+        List<List<EbaySellApiClient.OfferPriceQuantity>> captured = java.util.Collections.synchronizedList(new ArrayList<>());
+        when(sellClient.bulkUpdatePriceQuantity(anyList())).thenAnswer(invocation -> {
+            List<EbaySellApiClient.OfferPriceQuantity> updates = invocation.getArgument(0);
+            captured.add(List.copyOf(updates));
+            return updates.stream().map(u -> new EbaySellApiClient.OfferUpdateResult(u.sku(), u.offerId(), 200, null))
+                    .toList();
+        });
+        pages(liveSkus);
+
+        service.runSingleRound(7L, 1, new BigDecimal("100"), Map.of(), new AtomicBoolean());
+
+        assertThat(captured).hasSize(2);
+        long l2Batches = captured.stream()
+                .filter(batch -> batch.stream().anyMatch(u -> u.sku().startsWith("L2-SKU-")))
+                .count();
+        assertThat(l2Batches).isEqualTo(1);
     }
 
     @Test

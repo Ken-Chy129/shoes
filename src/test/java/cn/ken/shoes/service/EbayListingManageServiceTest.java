@@ -484,6 +484,68 @@ class EbayListingManageServiceTest {
     }
 
     @Test
+    void relistRestocksAndRetriesSystemGroupOn25004WithoutTradingFallback() {
+        EbayListingDO s9 = new EbayListingDO();
+        s9.setSku("S9");
+        s9.setOfferId("OF9");
+        s9.setListingId("1");
+        s9.setStyleId("DD1391-100");
+        s9.setRegion("hk");
+        s9.setQuantity(0);
+        when(listingMapper.selectByListingIds(anyList())).thenReturn(List.of(s9));
+        String groupKey = EbayListingFactory.inventoryGroupKey("DD1391-100",
+                cn.ken.shoes.model.ebay.EbayListingRegion.HK);
+        when(sell.publishOfferByInventoryItemGroup(eq(groupKey), any()))
+                .thenThrow(new EbayApiException("eBay API request failed (HTTP 400): 25004: invalid quantity"))
+                .thenReturn("99");
+        when(sell.bulkUpdatePriceQuantity(anyList())).thenReturn(List.of(
+                new EbaySellApiClient.OfferUpdateResult("S9", "OF9", 200, null)));
+
+        service.runRelist(9L, List.of("1"), new AtomicBoolean());
+
+        ArgumentCaptor<List<EbaySellApiClient.OfferPriceQuantity>> restock = ArgumentCaptor.forClass(List.class);
+        verify(sell).bulkUpdatePriceQuantity(restock.capture());
+        assertThat(restock.getValue()).singleElement().satisfies(u -> {
+            assertThat(u.sku()).isEqualTo("S9");
+            assertThat(u.offerId()).isEqualTo("OF9");
+            assertThat(u.availableQuantity()).isEqualTo(1);
+            assertThat(u.syncInventoryQuantity()).isTrue();
+            assertThat(u.price()).isNull();
+        });
+        verify(trading, never()).relistFixedPriceItem(anyString());
+        verify(listingMapper).updatePriceAndQuantity("S9", null, 1);
+        verify(listingMapper).relinkListing("1", "99");
+        verify(taskMapper).updateTaskStatus(9L, "success");
+    }
+
+    @Test
+    void relistFallsBackToIndividualInventoryRestockWhenBulkRejectsUnpublishedOffer() {
+        EbayListingDO s9 = new EbayListingDO();
+        s9.setSku("S9");
+        s9.setOfferId("OF9");
+        s9.setListingId("1");
+        s9.setStyleId("DD1391-100");
+        s9.setRegion("hk");
+        s9.setQuantity(0);
+        when(listingMapper.selectByListingIds(anyList())).thenReturn(List.of(s9));
+        String groupKey = EbayListingFactory.inventoryGroupKey("DD1391-100",
+                cn.ken.shoes.model.ebay.EbayListingRegion.HK);
+        when(sell.publishOfferByInventoryItemGroup(eq(groupKey), any()))
+                .thenThrow(new EbayApiException("eBay API request failed (HTTP 400): 25004: invalid quantity"))
+                .thenReturn("99");
+        when(sell.bulkUpdatePriceQuantity(anyList())).thenReturn(List.of(
+                new EbaySellApiClient.OfferUpdateResult("S9", "OF9", 400, "HTTP 400: 25713: unpublished")));
+
+        service.runRelist(9L, List.of("1"), new AtomicBoolean());
+
+        verify(sell).updateInventoryItemQuantity(eq("S9"), eq(1), anyString());
+        verify(sell).updateOfferQuantity(eq("OF9"), eq(1), anyString());
+        verify(trading, never()).relistFixedPriceItem(anyString());
+        verify(listingMapper).relinkListing("1", "99");
+        verify(taskMapper).updateTaskStatus(9L, "success");
+    }
+
+    @Test
     void rejectsEmptyItemIdInput() {
         assertThatThrownBy(() -> EbayListingManageService.normalizeItemIds(List.of(new EbayItemIdExcel())))
                 .hasMessageContaining("没有物品编号");

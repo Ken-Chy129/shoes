@@ -274,21 +274,23 @@ public class EbayPriceSyncService {
         int[] counters = new int[6]; // changed, noPrice, failed, groupWithdrawn, removedByEbay, detached
         Set<String> pricedGroups = pricedGroups(bySku.values(), planned);
         EbayRepricingRecovery.Round recoveryRound = recovery.newRound();
-        List<List<PlannedUpdate>> batches = partition(planned, EbaySellApiClient.BULK_PRICE_QUANTITY_LIMIT);
-        for (int i = 0; i < batches.size(); i += PARALLEL_BATCHES) {
+        List<List<List<PlannedUpdate>>> waves = EbayBatchPlanner.planWaves(
+                planned, this::batchKey, EbaySellApiClient.BULK_PRICE_QUANTITY_LIMIT, PARALLEL_BATCHES);
+        int processed = 0;
+        for (int waveIndex = 0; waveIndex < waves.size(); waveIndex++) {
             ensureNotCancelled(cancelled);
-            List<List<PlannedUpdate>> wave = batches.subList(i, Math.min(i + PARALLEL_BATCHES, batches.size()));
+            List<List<PlannedUpdate>> wave = waves.get(waveIndex);
             List<List<EbayRepricingRecovery.Resolution>> results = submitWave(wave, recoveryRound, pricedGroups);
             for (int b = 0; b < wave.size(); b++) {
                 recordBatch(taskId, round, wave.get(b), results.get(b), counters);
+                processed += wave.get(b).size();
             }
-            if ((i / PARALLEL_BATCHES) % PROGRESS_EVERY_WAVES == 0) {
+            if (waveIndex % PROGRESS_EVERY_WAVES == 0) {
                 taskMapper.updateTaskAttributes(taskId, withRecovery(
                         attributes(contexts.size(), counters[0], counters[1], skipped), counters)
                         .fluentPut("skippedUsRegion", skippedUsRegion)
                         .fluentPut("failed", counters[2])
-                        .fluentPut("processed", Math.min((i + wave.size()) * EbaySellApiClient.BULK_PRICE_QUANTITY_LIMIT,
-                                planned.size()))
+                        .fluentPut("processed", processed)
                         .toJSONString());
             }
         }
@@ -336,6 +338,11 @@ public class EbayPriceSyncService {
             }
         }
         return priced;
+    }
+
+    private String batchKey(PlannedUpdate plan) {
+        String listingId = plan.context().mapping().getListingId();
+        return listingId != null && !listingId.isBlank() ? listingId.trim() : groupId(plan.context().mapping());
     }
 
     private static String groupId(EbayListingDO mapping) {

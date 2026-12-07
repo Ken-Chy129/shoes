@@ -482,6 +482,44 @@ class EbaySellApiClientTest {
                 .hasMessageContaining("No inventory item exists for the supplied SKU");
     }
 
+    @Test
+    void bulkUpdateCanAlsoSyncShipToLocationAvailability() throws Exception {
+        server.enqueue(jsonResponse("{\"responses\":[{\"statusCode\":200,\"sku\":\"SKU-1\",\"offerId\":\"offer-1\"}]}"));
+
+        List<EbaySellApiClient.OfferUpdateResult> results = client.bulkUpdatePriceQuantity(List.of(
+                new EbaySellApiClient.OfferPriceQuantity("SKU-1", "offer-1", null, "USD", 1, true)));
+
+        RecordedRequest request = server.takeRequest();
+        JSONObject item = JSON.parseObject(request.getBody().readUtf8()).getJSONArray("requests").getJSONObject(0);
+        assertThat(item.getJSONObject("shipToLocationAvailability").getInteger("quantity")).isEqualTo(1);
+        assertThat(item.getJSONArray("offers").getJSONObject(0).getInteger("availableQuantity")).isEqualTo(1);
+        assertThat(results.get(0).success()).isTrue();
+    }
+
+    @Test
+    void updatesOfferQuantityPreservingPoliciesAndStrippingReadOnlyFields() throws Exception {
+        server.enqueue(jsonResponse("""
+                {"offerId":"offer-1","sku":"SKU-1","marketplaceId":"EBAY_US","format":"FIXED_PRICE",
+                 "status":"UNPUBLISHED","availableQuantity":0,"categoryId":"15709",
+                 "pricingSummary":{"price":{"value":"120.00","currency":"USD"}},
+                 "listing":{"listingId":"old-1","listingStatus":"ENDED"}}
+                """));
+        server.enqueue(new MockResponse().setResponseCode(204));
+
+        client.updateOfferQuantity("offer-1", 1, "en-US");
+
+        RecordedRequest get = server.takeRequest();
+        assertThat(get.getMethod()).isEqualTo("GET");
+        assertThat(get.getPath()).isEqualTo("/sell/inventory/v1/offer/offer-1");
+        RecordedRequest put = server.takeRequest();
+        assertThat(put.getMethod()).isEqualTo("PUT");
+        assertThat(put.getPath()).isEqualTo("/sell/inventory/v1/offer/offer-1");
+        JSONObject body = JSON.parseObject(put.getBody().readUtf8());
+        assertThat(body.getInteger("availableQuantity")).isEqualTo(1);
+        assertThat(body.getString("categoryId")).isEqualTo("15709");
+        assertThat(body).doesNotContainKeys("offerId", "status", "listing");
+    }
+
     private MockResponse jsonResponse(String body) {
         return new MockResponse()
                 .setResponseCode(200)

@@ -165,7 +165,7 @@ class EbayRepricingRecovery {
         private Resolution restockAndReprice(Target target) {
             OfferPriceQuantity original = target.update();
             Target restocked = new Target(new OfferPriceQuantity(original.sku(), original.offerId(), original.price(),
-                    original.currency(), RESTOCK_QUANTITY), target.styleId(), target.region(), target.groupHasNoPrice(),
+                    original.currency(), RESTOCK_QUANTITY, true), target.styleId(), target.region(), target.groupHasNoPrice(),
                     false);
             OfferUpdateResult retry = retryTransient(List.of(restocked), updateWithSplit(List.of(restocked)))
                     .get(offerId(target));
