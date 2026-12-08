@@ -788,6 +788,189 @@ class EbayListingManageServiceTest {
     }
 
     @Test
+    void rebindDecoupledDoesNotThrowNpeWhenLiveVariationMissingAndLocalQuantityNull() {
+        SellerListing decoupled = new SellerListing(
+                "407335384809", "Nike Dunk DD1391-100", null, "Active",
+                Instant.now(), Instant.now().plusSeconds(86400), "P1D", 0,
+                "Shoes", null, "FixedPriceItem", "407200000001", null, null, "HK",
+                List.of(new ListingVariation("SKU-LIVE", "8", new BigDecimal("199.00"), 1, 0)));
+        when(trading.getItem("407335384809")).thenReturn(decoupled);
+
+        EbayListingDO liveRow = new EbayListingDO();
+        liveRow.setSku("SKU-LIVE");
+        liveRow.setOfferId("OF-LIVE");
+        liveRow.setListingId("407335384809");
+        liveRow.setStyleId("DD1391-100");
+        liveRow.setRegion("hk");
+        liveRow.setStatus("active");
+        // Second SKU is missing from live variations and has null local quantity -> previously threw NPE on unboxing.
+        EbayListingDO nullQtyRow = new EbayListingDO();
+        nullQtyRow.setSku("SKU-NULL-QTY");
+        nullQtyRow.setOfferId("OF-NULL-QTY");
+        nullQtyRow.setListingId("407335384809");
+        nullQtyRow.setStyleId("DD1391-100");
+        nullQtyRow.setRegion("hk");
+        nullQtyRow.setStatus("active");
+        nullQtyRow.setQuantity(null);
+        when(listingMapper.selectByListingIds(List.of("407335384809"))).thenReturn(List.of(liveRow, nullQtyRow));
+
+        String groupKey = EbayListingFactory.inventoryGroupKey("DD1391-100",
+                cn.ken.shoes.model.ebay.EbayListingRegion.HK);
+        when(sell.getInventoryItemGroup(groupKey)).thenReturn(java.util.Optional.of(
+                com.alibaba.fastjson.JSON.parseObject("{\"variantSKUs\":[\"SKU-LIVE\",\"SKU-NULL-QTY\"]}")));
+        when(sell.getOffer("OF-LIVE")).thenReturn(com.alibaba.fastjson.JSON.parseObject(
+                "{\"offerId\":\"OF-LIVE\",\"status\":\"UNPUBLISHED\"}"));
+        when(trading.endItems(List.of("407335384809"))).thenReturn(List.of(
+                new EbayTradingApiClient.EndItemResult("407335384809", true, false, null)));
+        when(sell.publishOfferByInventoryItemGroup(eq(groupKey), any())).thenReturn("407999000111");
+
+        service.runRebindDecoupled(56L, 0, false, List.of("407335384809"), new AtomicBoolean());
+
+        verify(sell).updateInventoryItemQuantity(eq("SKU-LIVE"), eq(1), anyString());
+        verify(sell, never()).updateInventoryItemQuantity(eq("SKU-NULL-QTY"), anyInt(), anyString());
+        verify(listingMapper).relinkListing("407335384809", "407999000111");
+        verify(taskMapper).updateTaskStatus(56L, "success");
+    }
+
+    @Test
+    void rebindDecoupledRealignsGroupWhenOverwrittenByUnpublishedOldSkus() {
+        SellerListing decoupled = new SellerListing(
+                "407419351671", "Nike Dunk US Sizes", null, "Active",
+                Instant.now(), Instant.now().plusSeconds(86400), "P1D", 0,
+                "Shoes", null, "FixedPriceItem", "407200000002", null, null, "HK",
+                List.of(
+                        new ListingVariation("SKU-US-7", "7", new BigDecimal("210.00"), 1, 0),
+                        new ListingVariation("SKU-US-8", "8", new BigDecimal("220.00"), 1, 0)));
+        when(trading.getItem("407419351671")).thenReturn(decoupled);
+
+        EbayListingDO us7 = new EbayListingDO();
+        us7.setSku("SKU-US-7"); us7.setOfferId("OF-US-7"); us7.setListingId("407419351671");
+        us7.setStyleId("DD1391-200"); us7.setRegion("hk"); us7.setStatus("active");
+        EbayListingDO us8 = new EbayListingDO();
+        us8.setSku("SKU-US-8"); us8.setOfferId("OF-US-8"); us8.setListingId("407419351671");
+        us8.setStyleId("DD1391-200"); us8.setRegion("hk"); us8.setStatus("active");
+        when(listingMapper.selectByListingIds(List.of("407419351671"))).thenReturn(List.of(us7, us8));
+
+        String groupKey = EbayListingFactory.inventoryGroupKey("DD1391-200",
+                cn.ken.shoes.model.ebay.EbayListingRegion.HK);
+        // Group was overwritten by ended EU listing SKUs
+        when(sell.getInventoryItemGroup(groupKey)).thenReturn(java.util.Optional.of(
+                com.alibaba.fastjson.JSON.parseObject("""
+                        {"inventoryItemGroupKey":"EBAY_GROUP_DD1391-200_HK",
+                         "title":"Nike Dunk US Sizes",
+                         "description":"desc",
+                         "imageUrls":["https://img.example/1.jpg"],
+                         "aspects":{"Brand":["Nike"],"US Shoe Size":["stale"]},
+                         "variantSKUs":["SKU-EU-40","SKU-EU-41"],
+                         "variesBy":{"specifications":[{"name":"EU Shoe Size","values":["40","41"]}]}}
+                        """)));
+        when(sell.getOffer("OF-US-7")).thenReturn(com.alibaba.fastjson.JSON.parseObject(
+                "{\"offerId\":\"OF-US-7\",\"status\":\"UNPUBLISHED\"}"));
+        when(sell.getOffersBySku("SKU-EU-40")).thenReturn(List.of(
+                com.alibaba.fastjson.JSON.parseObject("{\"offerId\":\"OF-EU-40\",\"status\":\"UNPUBLISHED\",\"marketplaceId\":\"EBAY_US\"}")));
+        when(sell.getOffersBySku("SKU-EU-41")).thenReturn(List.of(
+                com.alibaba.fastjson.JSON.parseObject("{\"offerId\":\"OF-EU-41\",\"status\":\"UNPUBLISHED\",\"marketplaceId\":\"EBAY_US\"}")));
+        when(sell.getInventoryItem("SKU-US-7")).thenReturn(java.util.Optional.of(
+                com.alibaba.fastjson.JSON.parseObject("{\"product\":{\"aspects\":{\"US Shoe Size\":[\"7\"]}}}")));
+        when(sell.getInventoryItem("SKU-US-8")).thenReturn(java.util.Optional.of(
+                com.alibaba.fastjson.JSON.parseObject("{\"product\":{\"aspects\":{\"US Shoe Size\":[\"8\"]}}}")));
+        when(trading.endItems(List.of("407419351671"))).thenReturn(List.of(
+                new EbayTradingApiClient.EndItemResult("407419351671", true, false, null)));
+        when(sell.publishOfferByInventoryItemGroup(eq(groupKey), any())).thenReturn("407999000222");
+
+        service.runRebindDecoupled(57L, 0, false, List.of("407419351671"), new AtomicBoolean());
+
+        verify(sell).deleteInventoryItemGroup(groupKey);
+        ArgumentCaptor<com.alibaba.fastjson.JSONObject> groupCaptor =
+                ArgumentCaptor.forClass(com.alibaba.fastjson.JSONObject.class);
+        verify(sell).createOrReplaceInventoryItemGroup(eq(groupKey), groupCaptor.capture(), anyString());
+        com.alibaba.fastjson.JSONObject rebuilt = groupCaptor.getValue();
+        assertThat(rebuilt).doesNotContainKey("inventoryItemGroupKey");
+        assertThat(rebuilt.getJSONArray("variantSKUs")).containsExactly("SKU-US-7", "SKU-US-8");
+        com.alibaba.fastjson.JSONObject spec = rebuilt.getJSONObject("variesBy")
+                .getJSONArray("specifications").getJSONObject(0);
+        assertThat(spec.getString("name")).isEqualTo("US Shoe Size");
+        assertThat(spec.getJSONArray("values")).containsExactly("7", "8");
+        assertThat(rebuilt.getJSONObject("aspects")).doesNotContainKey("US Shoe Size");
+        // Removed EU SKUs must not have their policies updated
+        verify(sell, never()).updateOfferPriceAndQuantity(eq("OF-EU-40"), any(), any(), any(), any(), any(), org.mockito.ArgumentMatchers.anyBoolean());
+        verify(sell, never()).updateOfferPriceAndQuantity(eq("OF-EU-41"), any(), any(), any(), any(), any(), org.mockito.ArgumentMatchers.anyBoolean());
+        verify(listingMapper).relinkListing("407419351671", "407999000222");
+        verify(taskMapper).updateTaskStatus(57L, "success");
+    }
+
+    @Test
+    void rebindDecoupledAbortsWithoutEndingWhenOldGroupSkuStillPublished() {
+        SellerListing decoupled = new SellerListing(
+                "407419351672", "Nike Dunk Conflict", null, "Active",
+                Instant.now(), Instant.now().plusSeconds(86400), "P1D", 0,
+                "Shoes", null, "FixedPriceItem", "407200000003", null, null, "HK",
+                List.of(new ListingVariation("SKU-US-7", "7", new BigDecimal("210.00"), 1, 0)));
+        when(trading.getItem("407419351672")).thenReturn(decoupled);
+
+        EbayListingDO us7 = new EbayListingDO();
+        us7.setSku("SKU-US-7"); us7.setOfferId("OF-US-7"); us7.setListingId("407419351672");
+        us7.setStyleId("DD1391-300"); us7.setRegion("hk"); us7.setStatus("active");
+        when(listingMapper.selectByListingIds(List.of("407419351672"))).thenReturn(List.of(us7));
+
+        String groupKey = EbayListingFactory.inventoryGroupKey("DD1391-300",
+                cn.ken.shoes.model.ebay.EbayListingRegion.HK);
+        when(sell.getInventoryItemGroup(groupKey)).thenReturn(java.util.Optional.of(
+                com.alibaba.fastjson.JSON.parseObject("{\"variantSKUs\":[\"SKU-EU-40\"],\"title\":\"T\"}")));
+        when(sell.getOffer("OF-US-7")).thenReturn(com.alibaba.fastjson.JSON.parseObject(
+                "{\"offerId\":\"OF-US-7\",\"status\":\"UNPUBLISHED\"}"));
+        when(sell.getOffersBySku("SKU-EU-40")).thenReturn(List.of(
+                com.alibaba.fastjson.JSON.parseObject("{\"offerId\":\"OF-EU-40\",\"status\":\"PUBLISHED\",\"marketplaceId\":\"EBAY_US\"}")));
+
+        service.runRebindDecoupled(58L, 0, false, List.of("407419351672"), new AtomicBoolean());
+
+        verify(sell, never()).deleteInventoryItemGroup(anyString());
+        verify(trading, never()).endItems(anyList());
+        verify(sell, never()).publishOfferByInventoryItemGroup(anyString(), any());
+        verify(taskMapper).updateTaskFailed(eq(58L), org.mockito.ArgumentMatchers.contains("失败 1"));
+    }
+
+    @Test
+    void rebindDecoupledRepairsCorruptedGroupOn25001AndRetriesPublish() {
+        SellerListing decoupled = new SellerListing(
+                "407419340632", "Nike Dunk 25001", null, "Active",
+                Instant.now(), Instant.now().plusSeconds(86400), "P1D", 0,
+                "Shoes", null, "FixedPriceItem", "407200000004", null, null, "HK",
+                List.of(new ListingVariation("SKU-1", "9", new BigDecimal("250.00"), 1, 0)));
+        when(trading.getItem("407419340632")).thenReturn(decoupled);
+
+        EbayListingDO row = new EbayListingDO();
+        row.setSku("SKU-1"); row.setOfferId("OF-1"); row.setListingId("407419340632");
+        row.setStyleId("DD1391-400"); row.setRegion("hk"); row.setStatus("active");
+        when(listingMapper.selectByListingIds(List.of("407419340632"))).thenReturn(List.of(row));
+
+        String groupKey = EbayListingFactory.inventoryGroupKey("DD1391-400",
+                cn.ken.shoes.model.ebay.EbayListingRegion.HK);
+        when(sell.getInventoryItemGroup(groupKey)).thenReturn(java.util.Optional.of(
+                com.alibaba.fastjson.JSON.parseObject("""
+                        {"inventoryItemGroupKey":"EBAY_GROUP_DD1391-400_HK",
+                         "title":"Nike Dunk 25001",
+                         "variantSKUs":["SKU-1"],
+                         "variesBy":{"specifications":[{"name":"US Shoe Size","values":["9"]}]}}
+                        """)));
+        when(sell.getOffer("OF-1")).thenReturn(com.alibaba.fastjson.JSON.parseObject(
+                "{\"offerId\":\"OF-1\",\"status\":\"UNPUBLISHED\"}"));
+        when(trading.endItems(List.of("407419340632"))).thenReturn(List.of(
+                new EbayTradingApiClient.EndItemResult("407419340632", true, false, null)));
+        when(sell.publishOfferByInventoryItemGroup(eq(groupKey), any()))
+                .thenThrow(new EbayApiException("eBay API request failed (HTTP 500): 25001: There was a system error."))
+                .thenReturn("407999000333");
+
+        service.runRebindDecoupled(59L, 0, false, List.of("407419340632"), new AtomicBoolean());
+
+        verify(sell).deleteInventoryItemGroup(groupKey);
+        verify(sell).createOrReplaceInventoryItemGroup(eq(groupKey), any(), anyString());
+        verify(listingMapper).relinkListing("407419340632", "407999000333");
+        verify(trading, never()).relistFixedPriceItem(anyString());
+        verify(taskMapper).updateTaskStatus(59L, "success");
+    }
+
+    @Test
     void rejectsEmptyItemIdInput() {
         assertThatThrownBy(() -> EbayListingManageService.normalizeItemIds(List.of(new EbayItemIdExcel())))
                 .hasMessageContaining("没有物品编号");

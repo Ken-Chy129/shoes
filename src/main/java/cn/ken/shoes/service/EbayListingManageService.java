@@ -21,6 +21,7 @@ import cn.ken.shoes.model.excel.EbaySetPriceExcel;
 import cn.ken.shoes.model.excel.EbaySetQuantityExcel;
 import cn.ken.shoes.model.ebay.EbayListingRegion;
 import cn.ken.shoes.model.task.TaskRequest;
+import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -930,8 +931,18 @@ public class EbayListingManageService {
     // ==================== 修复脱钩刊登 ====================
 
     private record RebindCandidate(String itemId, String relinkFromId, String groupKey, boolean isGroup,
-                                   List<String> groupVariantSkus, boolean offerNeedsWithdraw,
+                                   List<String> groupVariantSkus, JSONObject groupPayload,
+                                   boolean offerNeedsWithdraw,
                                    List<EbayListingDO> own, SellerListing liveListing) {
+    }
+
+    private record PreparedRebind(Map<String, SyncedSnapshot> synced,
+                                  List<String> effectiveGroupVariantSkus,
+                                  JSONObject effectiveGroupPayload,
+                                  boolean groupRealigned) {
+    }
+
+    private record RealignedGroup(List<String> variantSkus, JSONObject groupPayload) {
     }
 
     /**
@@ -1139,10 +1150,12 @@ public class EbayListingManageService {
             // 用 Inventory API 核验是否真脱钩，以及商品组/offer 是否存在（0 Trading 额度）
             boolean isGroup;
             List<String> groupVariantSkus;
+            JSONObject groupPayload;
             try {
                 Optional<JSONObject> groupOpt = sellClient.getInventoryItemGroup(groupKey);
                 isGroup = groupOpt.isPresent();
-                groupVariantSkus = extractVariantSkus(groupOpt.orElse(null));
+                groupPayload = groupOpt.orElse(null);
+                groupVariantSkus = extractVariantSkus(groupPayload);
             } catch (RuntimeException e) {
                 failed++;
                 recordEnd(taskId, itemId, own, "核验商品组失败(" + safeError(e) + ")");
@@ -1206,7 +1219,7 @@ public class EbayListingManageService {
                 recordEnd(taskId, itemId, own, "确认脱钩(演练模式未改动，可重绑)");
             } else {
                 confirmed.add(new RebindCandidate(itemId, resolvedRelinkFrom.get(itemId), groupKey, isGroup,
-                        groupVariantSkus, offerNeedsWithdraw, own, live));
+                        groupVariantSkus, groupPayload, offerNeedsWithdraw, own, live));
             }
             updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
                     confirmedCount, rebound, skipped, failed);
@@ -1228,20 +1241,20 @@ public class EbayListingManageService {
             List<RebindCandidate> wave = confirmed.subList(from,
                     Math.min(from + EbayTradingApiClient.END_ITEMS_LIMIT, confirmed.size()));
             List<RebindCandidate> readyToEnd = new ArrayList<>();
-            Map<String, Map<String, SyncedSnapshot>> syncedSnapshots = new HashMap<>();
+            Map<String, PreparedRebind> preparedByItem = new HashMap<>();
 
             for (RebindCandidate candidate : wave) {
                 if (cancelled.get()) {
                     break;
                 }
                 try {
-                    Map<String, SyncedSnapshot> synced = prepareInventoryForRebind(candidate);
-                    if (synced.isEmpty()) {
+                    PreparedRebind prepared = prepareInventoryForRebind(candidate);
+                    if (prepared.synced().isEmpty()) {
                         failed++;
                         recordEnd(taskId, candidate.itemId(), candidate.own(),
                                 "同步Inventory offer失败(无可用offer)，未下架原刊登");
                     } else {
-                        syncedSnapshots.put(candidate.itemId(), synced);
+                        preparedByItem.put(candidate.itemId(), prepared);
                         readyToEnd.add(candidate);
                     }
                 } catch (RuntimeException e) {
@@ -1298,10 +1311,11 @@ public class EbayListingManageService {
                 String recordedOfferOrItemId = null;
                 String resultText;
                 try {
-                    newItemId = republishAfterEndForRebind(candidate);
+                    PreparedRebind prepared = preparedByItem.get(candidate.itemId());
+                    newItemId = republishAfterEndForRebind(candidate, prepared);
                     recordedOfferOrItemId = newItemId;
                     relink(candidate.relinkFromId(), newItemId);
-                    updateSyncedLocalSnapshots(syncedSnapshots.getOrDefault(candidate.itemId(), Map.of()));
+                    updateSyncedLocalSnapshots(prepared == null ? Map.of() : prepared.synced());
                     rebound++;
                     resultText = "修复成功，新编号 " + newItemId;
                 } catch (Exception e) {
@@ -1334,7 +1348,7 @@ public class EbayListingManageService {
     private record SyncedSnapshot(BigDecimal price, Integer quantity) {
     }
 
-    private Map<String, SyncedSnapshot> prepareInventoryForRebind(RebindCandidate candidate) {
+    private PreparedRebind prepareInventoryForRebind(RebindCandidate candidate) {
         if (candidate.offerNeedsWithdraw()) {
             try {
                 if (candidate.isGroup()) {
@@ -1374,7 +1388,7 @@ public class EbayListingManageService {
                     : (mapping.getPrice() != null && mapping.getPrice().compareTo(BigDecimal.ZERO) > 0
                     ? mapping.getPrice() : null);
             Integer targetQty = liveVar != null
-                    ? liveVar.available()
+                    ? Integer.valueOf(liveVar.available())
                     : (mapping.getQuantity() != null && mapping.getQuantity() >= 0 ? mapping.getQuantity() : null);
             try {
                 if (targetQty != null) {
@@ -1394,46 +1408,219 @@ public class EbayListingManageService {
         if (synced.isEmpty() && lastError != null) {
             throw lastError;
         }
-        if (candidate.isGroup() && policyDefaults != null && candidate.groupVariantSkus() != null) {
-            syncExtraGroupOffersPolicies(candidate, coveredSkus, policyDefaults, false);
+        List<String> effectiveGroupSkus = candidate.groupVariantSkus() == null
+                ? List.of() : candidate.groupVariantSkus();
+        JSONObject effectiveGroupPayload = candidate.groupPayload();
+        boolean groupRealigned = false;
+        if (candidate.isGroup() && !synced.isEmpty() && effectiveGroupPayload != null
+                && !effectiveGroupSkus.isEmpty()
+                && !new LinkedHashSet<>(effectiveGroupSkus).containsAll(synced.keySet())) {
+            RealignedGroup realigned = realignInventoryGroupForRebind(candidate, synced, contentLanguage);
+            effectiveGroupSkus = realigned.variantSkus();
+            effectiveGroupPayload = realigned.groupPayload();
+            groupRealigned = true;
         }
-        return synced;
+        if (candidate.isGroup() && !groupRealigned && policyDefaults != null && !effectiveGroupSkus.isEmpty()) {
+            syncExtraGroupOffersPolicies(candidate, effectiveGroupSkus, coveredSkus, policyDefaults, false);
+        }
+        return new PreparedRebind(synced, effectiveGroupSkus, effectiveGroupPayload, groupRealigned);
     }
 
-    private String republishAfterEndForRebind(RebindCandidate candidate) {
-        try {
-            return publishCandidateOnce(candidate);
-        } catch (RuntimeException e) {
-            if (isPolicyPublishFailure(e)) {
-                EbayProperties.ListingSettings policyDefaults = resolveRebindPolicies(candidate.own());
-                if (policyDefaults != null) {
-                    log.info("修复脱钩重发布命中政策错误，强制刷新区域政策后重试, itemId:{}, groupKey:{}, err:{}",
+    /**
+     * 当商品组当前的 variantSKUs 已被同货号另一套尺码覆盖、未包含当前在售 own SKU 时，
+     * 先核验所有将被移出的旧 SKU 均不处于 PUBLISHED/在售状态，再按当前 own SKU 安全重建商品组。
+     * 该步骤在下架原刊登之前执行，失败时原在售刊登不受影响。
+     */
+    private RealignedGroup realignInventoryGroupForRebind(RebindCandidate candidate,
+                                                          Map<String, SyncedSnapshot> synced,
+                                                          String contentLanguage) {
+        String marketplaceId = properties.getDefaultMarketplaceId();
+        for (String oldSku : candidate.groupVariantSkus()) {
+            if (!notBlank(oldSku) || synced.containsKey(oldSku.trim())) {
+                continue;
+            }
+            List<JSONObject> offers = sellClient.getOffersBySku(oldSku.trim());
+            if (offers == null) {
+                continue;
+            }
+            for (JSONObject offer : offers) {
+                if (offer == null) {
+                    continue;
+                }
+                String offerMarketplace = offer.getString("marketplaceId");
+                if (notBlank(marketplaceId) && notBlank(offerMarketplace)
+                        && !marketplaceId.equalsIgnoreCase(offerMarketplace.trim())) {
+                    continue;
+                }
+                if (isOfferPublishedOrActive(offer)) {
+                    throw new IllegalStateException("商品组旧SKU仍处于PUBLISHED状态，拒绝覆盖重建: " + oldSku.trim());
+                }
+            }
+        }
+        Map<String, JSONObject> itemsBySku = new LinkedHashMap<>();
+        for (String sku : synced.keySet()) {
+            Optional<JSONObject> itemOpt = sellClient.getInventoryItem(sku);
+            if (itemOpt != null && itemOpt.isPresent()) {
+                itemsBySku.put(sku, itemOpt.get());
+            }
+        }
+        if (itemsBySku.isEmpty()) {
+            throw new IllegalStateException("未能读取到待重建商品组的库存项");
+        }
+        String originalSpecName = extractFirstVariesByName(candidate.groupPayload());
+        List<String> candidateNames = new ArrayList<>();
+        if (notBlank(originalSpecName)) {
+            candidateNames.add(originalSpecName.trim());
+        }
+        for (String fallback : List.of("US Shoe Size", "US Size", "EU Shoe Size", "EU Size",
+                "UK Shoe Size", "Shoe Size", "Size")) {
+            if (candidateNames.stream().noneMatch(n -> n.equalsIgnoreCase(fallback))) {
+                candidateNames.add(fallback);
+            }
+        }
+        String chosenSpecName = null;
+        int bestCoverage = 0;
+        int bestDistinct = 0;
+        for (String name : candidateNames) {
+            int coverage = 0;
+            Set<String> distinct = new LinkedHashSet<>();
+            String matchedExactKey = null;
+            for (JSONObject item : itemsBySku.values()) {
+                Map.Entry<String, String> found = extractInventoryItemAspect(item, name);
+                if (found != null && notBlank(found.getValue())) {
+                    coverage++;
+                    distinct.add(found.getValue());
+                    if (matchedExactKey == null) {
+                        matchedExactKey = found.getKey();
+                    }
+                }
+            }
+            if (coverage > bestCoverage
+                    || (coverage == bestCoverage && coverage > 0 && distinct.size() > bestDistinct)) {
+                bestCoverage = coverage;
+                bestDistinct = distinct.size();
+                chosenSpecName = matchedExactKey != null ? matchedExactKey : name;
+            }
+            if (notBlank(originalSpecName) && name.equalsIgnoreCase(originalSpecName)
+                    && coverage == itemsBySku.size()) {
+                break;
+            }
+        }
+        if (!notBlank(chosenSpecName) || bestCoverage == 0) {
+            throw new IllegalStateException("未能从库存项提取有效变体尺码属性，无法重建商品组");
+        }
+        Map<String, String> valueToSku = new LinkedHashMap<>();
+        for (Map.Entry<String, JSONObject> entry : itemsBySku.entrySet()) {
+            String sku = entry.getKey();
+            Map.Entry<String, String> found = extractInventoryItemAspect(entry.getValue(), chosenSpecName);
+            String val = found == null ? null : found.getValue();
+            if (!notBlank(val)) {
+                continue;
+            }
+            String existingSku = valueToSku.get(val);
+            if (existingSku == null) {
+                valueToSku.put(val, sku);
+            } else {
+                SyncedSnapshot curSnap = synced.get(sku);
+                SyncedSnapshot prevSnap = synced.get(existingSku);
+                boolean curInStock = curSnap != null && curSnap.quantity() != null && curSnap.quantity() > 0;
+                boolean prevInStock = prevSnap != null && prevSnap.quantity() != null && prevSnap.quantity() > 0;
+                if (curInStock && !prevInStock) {
+                    valueToSku.put(val, sku);
+                }
+            }
+        }
+        if (valueToSku.isEmpty()) {
+            throw new IllegalStateException("重建商品组缺少有效变体值");
+        }
+        List<String> rebuiltSkus = new ArrayList<>(valueToSku.values());
+        List<String> rebuiltValues = new ArrayList<>(valueToSku.keySet());
+        JSONObject rebuiltPayload = copyWritableGroupPayload(candidate.groupPayload());
+        rebuiltPayload.put("variantSKUs", new JSONArray(new ArrayList<>(rebuiltSkus)));
+        JSONObject spec = new JSONObject(true);
+        spec.put("name", chosenSpecName);
+        spec.put("values", new JSONArray(new ArrayList<>(rebuiltValues)));
+        JSONObject variesBy = new JSONObject(true);
+        variesBy.put("specifications", new JSONArray().fluentAdd(spec));
+        rebuiltPayload.put("variesBy", variesBy);
+        JSONObject groupAspects = rebuiltPayload.getJSONObject("aspects");
+        if (groupAspects != null) {
+            List<String> toRemove = new ArrayList<>();
+            for (String key : groupAspects.keySet()) {
+                if (key != null && key.equalsIgnoreCase(chosenSpecName)) {
+                    toRemove.add(key);
+                }
+            }
+            for (String key : toRemove) {
+                groupAspects.remove(key);
+            }
+        }
+        log.info("修复脱钩检测到商品组SKU与在售映射不一致，重建商品组, itemId:{}, groupKey:{}, spec:{}, oldSkus:{}, newSkus:{}",
+                candidate.itemId(), candidate.groupKey(), chosenSpecName,
+                candidate.groupVariantSkus().size(), rebuiltSkus.size());
+        sellClient.deleteInventoryItemGroup(candidate.groupKey());
+        sellClient.createOrReplaceInventoryItemGroup(candidate.groupKey(), rebuiltPayload, contentLanguage);
+        return new RealignedGroup(List.copyOf(rebuiltSkus), rebuiltPayload);
+    }
+
+    private String republishAfterEndForRebind(RebindCandidate candidate, PreparedRebind prepared) {
+        boolean policyRefreshed = false;
+        boolean groupRepaired = false;
+        boolean groupRealigned = prepared != null && prepared.groupRealigned();
+        boolean restocked = false;
+        List<String> effectiveGroupSkus = prepared != null && prepared.effectiveGroupVariantSkus() != null
+                ? prepared.effectiveGroupVariantSkus()
+                : candidate.groupVariantSkus();
+        JSONObject effectiveGroupPayload = prepared != null && prepared.effectiveGroupPayload() != null
+                ? prepared.effectiveGroupPayload()
+                : candidate.groupPayload();
+        while (true) {
+            try {
+                return publishCandidateOnce(candidate);
+            } catch (RuntimeException e) {
+                if (!policyRefreshed && isPolicyPublishFailure(e)) {
+                    EbayProperties.ListingSettings policyDefaults = resolveRebindPolicies(candidate.own());
+                    if (policyDefaults != null) {
+                        policyRefreshed = true;
+                        log.info("修复脱钩重发布命中政策错误，强制刷新区域政策后重试, itemId:{}, groupKey:{}, err:{}",
+                                candidate.itemId(), candidate.groupKey(), safeError(e));
+                        refreshAllCandidatePolicies(candidate, effectiveGroupSkus, policyDefaults);
+                        continue;
+                    }
+                }
+                if (!groupRealigned && candidate.isGroup() && isVariationSpecPublishFailure(e)
+                        && prepared != null && !prepared.synced().isEmpty()
+                        && isRecreateableGroupPayload(effectiveGroupPayload)) {
+                    groupRealigned = true;
+                    groupRepaired = true;
+                    log.warn("修复脱钩重发布命中25013变体规格冲突，按在售SKU去重重建商品组后重试, itemId:{}, groupKey:{}, err:{}",
                             candidate.itemId(), candidate.groupKey(), safeError(e));
-                    refreshAllCandidatePolicies(candidate, policyDefaults);
-                    return publishCandidateWithZeroStockRetry(candidate);
+                    RealignedGroup realigned = realignInventoryGroupForRebind(
+                            candidate, prepared.synced(), properties.getDefaultContentLanguage());
+                    effectiveGroupSkus = realigned.variantSkus();
+                    effectiveGroupPayload = realigned.groupPayload();
+                    continue;
                 }
-            }
-            if (isZeroQuantityPublishFailure(e)) {
-                String retried = retryPublishAfterZeroQuantity(candidate);
-                if (notBlank(retried)) {
-                    return retried;
+                if (!groupRepaired && candidate.isGroup() && isCorruptedGroupPublishFailure(e)
+                        && isRecreateableGroupPayload(effectiveGroupPayload)) {
+                    groupRepaired = true;
+                    log.warn("修复脱钩重发布命中25001/500，删除并重建商品组后重试, itemId:{}, groupKey:{}, err:{}",
+                            candidate.itemId(), candidate.groupKey(), safeError(e));
+                    JSONObject writablePayload = copyWritableGroupPayload(effectiveGroupPayload);
+                    sellClient.deleteInventoryItemGroup(candidate.groupKey());
+                    sellClient.createOrReplaceInventoryItemGroup(candidate.groupKey(), writablePayload,
+                            properties.getDefaultContentLanguage());
+                    continue;
                 }
-            }
-            throw e;
-        }
-    }
-
-    private String publishCandidateWithZeroStockRetry(RebindCandidate candidate) {
-        try {
-            return publishCandidateOnce(candidate);
-        } catch (RuntimeException e) {
-            if (isZeroQuantityPublishFailure(e)) {
-                String retried = retryPublishAfterZeroQuantity(candidate);
-                if (notBlank(retried)) {
-                    return retried;
+                if (!restocked && isZeroQuantityPublishFailure(e)) {
+                    restocked = true;
+                    String retried = retryPublishAfterZeroQuantity(candidate);
+                    if (notBlank(retried)) {
+                        return retried;
+                    }
                 }
+                throw e;
             }
-            throw e;
         }
     }
 
@@ -1466,7 +1653,8 @@ public class EbayListingManageService {
         return notBlank(retried) && !retried.equals(candidate.itemId()) ? retried : null;
     }
 
-    private void refreshAllCandidatePolicies(RebindCandidate candidate, EbayProperties.ListingSettings policyDefaults) {
+    private void refreshAllCandidatePolicies(RebindCandidate candidate, List<String> effectiveGroupSkus,
+                                             EbayProperties.ListingSettings policyDefaults) {
         String contentLanguage = properties.getDefaultContentLanguage();
         Set<String> coveredSkus = new LinkedHashSet<>();
         for (EbayListingDO mapping : candidate.own()) {
@@ -1482,16 +1670,17 @@ public class EbayListingManageService {
                         candidate.itemId(), mapping.getOfferId(), safeError(e));
             }
         }
-        if (candidate.isGroup() && candidate.groupVariantSkus() != null) {
-            syncExtraGroupOffersPolicies(candidate, coveredSkus, policyDefaults, true);
+        if (candidate.isGroup() && effectiveGroupSkus != null && !effectiveGroupSkus.isEmpty()) {
+            syncExtraGroupOffersPolicies(candidate, effectiveGroupSkus, coveredSkus, policyDefaults, true);
         }
     }
 
-    private void syncExtraGroupOffersPolicies(RebindCandidate candidate, Set<String> coveredSkus,
+    private void syncExtraGroupOffersPolicies(RebindCandidate candidate, List<String> groupVariantSkus,
+                                              Set<String> coveredSkus,
                                               EbayProperties.ListingSettings policyDefaults, boolean forceOverwrite) {
         String contentLanguage = properties.getDefaultContentLanguage();
         String marketplaceId = properties.getDefaultMarketplaceId();
-        for (String extraSku : candidate.groupVariantSkus()) {
+        for (String extraSku : groupVariantSkus) {
             if (!notBlank(extraSku) || coveredSkus.contains(extraSku.trim())) {
                 continue;
             }
@@ -1518,6 +1707,98 @@ public class EbayListingManageService {
                         candidate.itemId(), extraSku, safeError(e));
             }
         }
+    }
+
+    private static boolean isOfferPublishedOrActive(JSONObject offer) {
+        if (offer == null) {
+            return false;
+        }
+        if ("PUBLISHED".equalsIgnoreCase(offer.getString("status"))) {
+            return true;
+        }
+        JSONObject listing = offer.getJSONObject("listing");
+        String listingStatus = listing == null ? null : listing.getString("listingStatus");
+        return "ACTIVE".equalsIgnoreCase(listingStatus) || "OUT_OF_STOCK".equalsIgnoreCase(listingStatus);
+    }
+
+    private static boolean isCorruptedGroupPublishFailure(Throwable e) {
+        String msg = e == null ? null : e.getMessage();
+        if (!notBlank(msg)) {
+            return false;
+        }
+        return msg.contains("25001") || msg.contains("HTTP 500");
+    }
+
+    private static boolean isVariationSpecPublishFailure(Throwable e) {
+        String msg = e == null ? null : e.getMessage();
+        return notBlank(msg) && msg.contains("25013");
+    }
+
+    private static boolean isRecreateableGroupPayload(JSONObject groupPayload) {
+        return groupPayload != null && !groupPayload.isEmpty() && !extractVariantSkus(groupPayload).isEmpty();
+    }
+
+    private static JSONObject copyWritableGroupPayload(JSONObject group) {
+        JSONObject copy = new JSONObject(true);
+        if (group == null) {
+            return copy;
+        }
+        JSONObject cloned = JSONObject.parseObject(group.toJSONString());
+        for (String field : List.of("title", "subtitle", "description", "imageUrls", "aspects",
+                "variantSKUs", "variesBy", "videoIds")) {
+            if (cloned.containsKey(field) && cloned.get(field) != null) {
+                copy.put(field, cloned.get(field));
+            }
+        }
+        return copy;
+    }
+
+    private static String extractFirstVariesByName(JSONObject group) {
+        if (group == null) {
+            return null;
+        }
+        JSONObject variesBy = group.getJSONObject("variesBy");
+        JSONArray specs = variesBy == null ? null : variesBy.getJSONArray("specifications");
+        if (specs == null || specs.isEmpty()) {
+            return null;
+        }
+        JSONObject first = specs.getJSONObject(0);
+        String name = first == null ? null : first.getString("name");
+        return notBlank(name) ? name.trim() : null;
+    }
+
+    private static Map.Entry<String, String> extractInventoryItemAspect(JSONObject item, String aspectName) {
+        if (item == null || !notBlank(aspectName)) {
+            return null;
+        }
+        JSONObject product = item.getJSONObject("product");
+        JSONObject aspects = product == null ? null : product.getJSONObject("aspects");
+        if (aspects == null || aspects.isEmpty()) {
+            return null;
+        }
+        String matchedKey = aspects.containsKey(aspectName) ? aspectName : null;
+        if (matchedKey == null) {
+            for (String key : aspects.keySet()) {
+                if (key != null && key.equalsIgnoreCase(aspectName)) {
+                    matchedKey = key;
+                    break;
+                }
+            }
+        }
+        if (matchedKey == null) {
+            return null;
+        }
+        JSONArray values = aspects.getJSONArray(matchedKey);
+        if (values == null || values.isEmpty()) {
+            return null;
+        }
+        for (int i = 0; i < values.size(); i++) {
+            String val = values.getString(i);
+            if (notBlank(val)) {
+                return Map.entry(matchedKey, val.trim());
+            }
+        }
+        return null;
     }
 
     private String tryRestoreEndedListing(String endedItemId) {

@@ -606,6 +606,63 @@ class EbaySellApiClientTest {
                 .getJSONObject("listingPolicies").getString("fulfillmentPolicyId")).isEqualTo("260724625010");
     }
 
+    @Test
+    void updatesInventoryQuantitySanitizingInvalidZeroWeightPackageInfo() throws Exception {
+        // Case 1: weight.value=0.0 and no dimensions/packageType -> omit packageWeightAndSize completely.
+        server.enqueue(jsonResponse("""
+                {"sku":"SKU-ZERO-W","condition":"NEW",
+                 "packageWeightAndSize":{"weight":{"value":0.0,"unit":"POUND"},"shippingIrregular":false},
+                 "product":{"title":"Shoe","aspects":{"Brand":["Nike"]}},
+                 "availability":{"shipToLocationAvailability":{"quantity":1}}}
+                """));
+        server.enqueue(new MockResponse().setResponseCode(204));
+
+        client.updateInventoryItemQuantity("SKU-ZERO-W", 2, "en-US");
+
+        server.takeRequest(); // GET
+        RecordedRequest put1 = server.takeRequest();
+        JSONObject payload1 = JSON.parseObject(put1.getBody().readUtf8());
+        assertThat(payload1).doesNotContainKey("packageWeightAndSize");
+        assertThat(payload1.getJSONObject("availability")
+                .getJSONObject("shipToLocationAvailability").getIntValue("quantity")).isEqualTo(2);
+
+        // Case 2: weight.value=0.0 with packageType -> strip weight only, keep packageType.
+        server.enqueue(jsonResponse("""
+                {"sku":"SKU-BOX-W","condition":"NEW",
+                 "packageWeightAndSize":{"weight":{"value":0.0,"unit":"POUND"},"packageType":"MAILING_BOX"},
+                 "product":{"title":"Shoe"},
+                 "availability":{"shipToLocationAvailability":{"quantity":1}}}
+                """));
+        server.enqueue(new MockResponse().setResponseCode(204));
+
+        client.updateInventoryItemQuantity("SKU-BOX-W", 1, "en-US");
+
+        server.takeRequest(); // GET
+        RecordedRequest put2 = server.takeRequest();
+        JSONObject payload2 = JSON.parseObject(put2.getBody().readUtf8());
+        JSONObject pkg2 = payload2.getJSONObject("packageWeightAndSize");
+        assertThat(pkg2).isNotNull();
+        assertThat(pkg2).doesNotContainKey("weight");
+        assertThat(pkg2.getString("packageType")).isEqualTo("MAILING_BOX");
+
+        // Case 3: positive weight -> preserved.
+        server.enqueue(jsonResponse("""
+                {"sku":"SKU-OK-W","condition":"NEW",
+                 "packageWeightAndSize":{"weight":{"value":2.5,"unit":"POUND"}},
+                 "product":{"title":"Shoe"},
+                 "availability":{"shipToLocationAvailability":{"quantity":1}}}
+                """));
+        server.enqueue(new MockResponse().setResponseCode(204));
+
+        client.updateInventoryItemQuantity("SKU-OK-W", 1, "en-US");
+
+        server.takeRequest(); // GET
+        RecordedRequest put3 = server.takeRequest();
+        JSONObject payload3 = JSON.parseObject(put3.getBody().readUtf8());
+        assertThat(payload3.getJSONObject("packageWeightAndSize")
+                .getJSONObject("weight").getBigDecimal("value")).isEqualByComparingTo("2.5");
+    }
+
     private MockResponse jsonResponse(String body) {
         return new MockResponse()
                 .setResponseCode(200)

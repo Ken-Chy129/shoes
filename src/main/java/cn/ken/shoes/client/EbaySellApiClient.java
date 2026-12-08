@@ -140,10 +140,15 @@ public class EbaySellApiClient {
         JSONObject current = getInventoryItem(sku)
                 .orElseThrow(() -> new EbayApiException("eBay inventory item does not exist: " + sku));
         JSONObject payload = new JSONObject(true);
-        for (String field : List.of("condition", "conditionDescription",
-                "packageWeightAndSize", "product")) {
+        for (String field : List.of("condition", "conditionDescription", "product")) {
             if (current.containsKey(field)) {
                 payload.put(field, current.get(field));
+            }
+        }
+        if (current.containsKey("packageWeightAndSize")) {
+            JSONObject sanitized = sanitizePackageWeightAndSize(current.getJSONObject("packageWeightAndSize"));
+            if (sanitized != null) {
+                payload.put("packageWeightAndSize", sanitized);
             }
         }
         JSONObject availability = current.getJSONObject("availability");
@@ -162,6 +167,36 @@ public class EbaySellApiClient {
         shipAvailability.put("quantity", quantity);
         createOrReplaceInventoryItem(sku, payload, contentLanguage);
         return previousQuantity;
+    }
+
+    /**
+     * eBay GET inventory_item 偶发返回 weight.value=0.0 的历史数据，PUT 原样回写会被 25709 拒绝。
+     * 这里清洗掉无效重量；若移除后已无有效包裹信息（weight/dimensions/packageType 均为空），则整块省略。
+     */
+    private static JSONObject sanitizePackageWeightAndSize(JSONObject raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        JSONObject copy = JSONObject.parseObject(raw.toJSONString());
+        JSONObject weight = copy.getJSONObject("weight");
+        if (weight != null) {
+            BigDecimal value = null;
+            try {
+                value = weight.getBigDecimal("value");
+            } catch (RuntimeException ignored) {
+                value = null;
+            }
+            if (value == null || value.compareTo(BigDecimal.ZERO) <= 0) {
+                copy.remove("weight");
+            }
+        }
+        boolean hasWeight = copy.getJSONObject("weight") != null;
+        boolean hasDimensions = copy.getJSONObject("dimensions") != null;
+        boolean hasPackageType = hasText(copy.getString("packageType"));
+        if (!hasWeight && !hasDimensions && !hasPackageType) {
+            return null;
+        }
+        return copy;
     }
 
     public String publishOffer(String offerId) {
