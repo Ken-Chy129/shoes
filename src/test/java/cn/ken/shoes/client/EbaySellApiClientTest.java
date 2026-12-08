@@ -552,6 +552,60 @@ class EbaySellApiClientTest {
         assertThat(server.getRequestCount() - before).isEqualTo(1);
     }
 
+    @Test
+    void backfillsMissingPoliciesAndForceOverwritesWhenRequested() throws Exception {
+        // Price & quantity already match, but listingPolicies is missing IDs -> must PUT to backfill.
+        server.enqueue(jsonResponse("""
+                {"offerId":"offer-9","sku":"SKU-9","marketplaceId":"EBAY_US","format":"FIXED_PRICE",
+                 "status":"UNPUBLISHED","availableQuantity":1,"categoryId":"15709",
+                 "merchantLocationKey":"hong_kong_mong_kok",
+                 "listingPolicies":{"eBayPlusIfEligible":false},
+                 "pricingSummary":{"price":{"value":"921.65","currency":"USD"}}}
+                """));
+        server.enqueue(new MockResponse().setResponseCode(204));
+
+        EbayProperties.ListingSettings defaults = new EbayProperties.ListingSettings(
+                "hong_kong_mong_kok", "260724625010", "260724811010", "260724808010");
+        client.updateOfferPriceAndQuantity("offer-9", new BigDecimal("921.65"), "USD", 1, "en-US", defaults, false);
+
+        server.takeRequest(); // GET
+        RecordedRequest put = server.takeRequest();
+        assertThat(put.getMethod()).isEqualTo("PUT");
+        JSONObject body = JSON.parseObject(put.getBody().readUtf8());
+        JSONObject pol = body.getJSONObject("listingPolicies");
+        assertThat(pol.getString("fulfillmentPolicyId")).isEqualTo("260724625010");
+        assertThat(pol.getString("paymentPolicyId")).isEqualTo("260724811010");
+        assertThat(pol.getString("returnPolicyId")).isEqualTo("260724808010");
+        assertThat(pol.getBoolean("eBayPlusIfEligible")).isFalse();
+
+        // When non-blank policies already exist and forceOverwrite=false -> skip PUT.
+        server.enqueue(jsonResponse("""
+                {"offerId":"offer-9","sku":"SKU-9","status":"UNPUBLISHED","availableQuantity":1,
+                 "merchantLocationKey":"hong_kong_mong_kok",
+                 "listingPolicies":{"fulfillmentPolicyId":"OLD_POLICY","paymentPolicyId":"260724811010","returnPolicyId":"260724808010"},
+                 "pricingSummary":{"price":{"value":"921.65","currency":"USD"}}}
+                """));
+        int before = server.getRequestCount();
+        client.updateOfferPriceAndQuantity("offer-9", new BigDecimal("921.65"), "USD", 1, "en-US", defaults, false);
+        assertThat(server.getRequestCount() - before).isEqualTo(1);
+        server.takeRequest(); // drain skipped GET
+
+        // When forceOverwrite=true -> overwrite OLD_POLICY with current default.
+        server.enqueue(jsonResponse("""
+                {"offerId":"offer-9","sku":"SKU-9","status":"UNPUBLISHED","availableQuantity":1,
+                 "merchantLocationKey":"hong_kong_mong_kok",
+                 "listingPolicies":{"fulfillmentPolicyId":"OLD_POLICY","paymentPolicyId":"260724811010","returnPolicyId":"260724808010"},
+                 "pricingSummary":{"price":{"value":"921.65","currency":"USD"}}}
+                """));
+        server.enqueue(new MockResponse().setResponseCode(204));
+        client.updateOfferPriceAndQuantity("offer-9", null, null, null, "en-US", defaults, true);
+        server.takeRequest(); // GET
+        RecordedRequest putForce = server.takeRequest();
+        assertThat(putForce.getMethod()).isEqualTo("PUT");
+        assertThat(JSON.parseObject(putForce.getBody().readUtf8())
+                .getJSONObject("listingPolicies").getString("fulfillmentPolicyId")).isEqualTo("260724625010");
+    }
+
     private MockResponse jsonResponse(String body) {
         return new MockResponse()
                 .setResponseCode(200)

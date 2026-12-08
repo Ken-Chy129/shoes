@@ -352,8 +352,22 @@ public class EbaySellApiClient {
      */
     public void updateOfferPriceAndQuantity(String offerId, BigDecimal price, String currency,
                                             Integer quantity, String contentLanguage) {
-        if (price == null && quantity == null) {
-            throw new IllegalArgumentException("price or quantity is required");
+        updateOfferPriceAndQuantity(offerId, price, currency, quantity, contentLanguage, null, false);
+    }
+
+    /**
+     * 更新单个 offer（含 UNPUBLISHED 状态）的价格、可售数量与政策/发货地配置。
+     * 当 fallbackPolicies 非空时：
+     * - forceOverwritePolicies=false：仅补齐缺失的 fulfillmentPolicyId/paymentPolicyId/returnPolicyId/merchantLocationKey；
+     * - forceOverwritePolicies=true：统一刷新为当前区域配置（用于修复失效政策引发的 25007 等报错）。
+     * 若价格、数量、政策与发货地均无需改动，则跳过 PUT 写入。
+     */
+    public void updateOfferPriceAndQuantity(String offerId, BigDecimal price, String currency,
+                                            Integer quantity, String contentLanguage,
+                                            EbayProperties.ListingSettings fallbackPolicies,
+                                            boolean forceOverwritePolicies) {
+        if (price == null && quantity == null && fallbackPolicies == null) {
+            throw new IllegalArgumentException("price, quantity, or fallbackPolicies is required");
         }
         if (quantity != null && quantity < 0) {
             throw new IllegalArgumentException("offer quantity cannot be negative");
@@ -367,10 +381,11 @@ public class EbaySellApiClient {
                 || (current.getInteger("availableQuantity") != null
                 && current.getInteger("availableQuantity").intValue() == quantity.intValue());
         boolean priceMatches = targetPrice == null || offerPriceMatches(current, targetPrice, currency);
-        if (quantityMatches && priceMatches) {
+        JSONObject payload = JSONObject.parseObject(current.toJSONString());
+        boolean policiesChanged = applyOfferPolicies(payload, fallbackPolicies, forceOverwritePolicies);
+        if (quantityMatches && priceMatches && !policiesChanged) {
             return;
         }
-        JSONObject payload = JSONObject.parseObject(current.toJSONString());
         payload.remove("offerId");
         payload.remove("status");
         payload.remove("listing");
@@ -393,6 +408,59 @@ public class EbaySellApiClient {
                     .fluentPut("value", targetPrice.toPlainString()));
         }
         updateOffer(offerId, payload, contentLanguage);
+    }
+
+    private static boolean applyOfferPolicies(JSONObject payload, EbayProperties.ListingSettings fallbackPolicies,
+                                              boolean forceOverwrite) {
+        if (fallbackPolicies == null) {
+            return false;
+        }
+        boolean changed = false;
+        if (hasText(fallbackPolicies.merchantLocationKey())) {
+            String curLoc = payload.getString("merchantLocationKey");
+            String targetLoc = fallbackPolicies.merchantLocationKey().trim();
+            if (!hasText(curLoc) || (forceOverwrite && !targetLoc.equals(curLoc.trim()))) {
+                payload.put("merchantLocationKey", targetLoc);
+                changed = true;
+            }
+        }
+        JSONObject policies = payload.getJSONObject("listingPolicies");
+        boolean policiesCreated = false;
+        if (policies == null) {
+            policies = new JSONObject(true);
+            policiesCreated = true;
+        }
+        boolean policyFieldChanged = false;
+        policyFieldChanged |= applyPolicyField(policies, "fulfillmentPolicyId",
+                fallbackPolicies.fulfillmentPolicyId(), forceOverwrite);
+        policyFieldChanged |= applyPolicyField(policies, "paymentPolicyId",
+                fallbackPolicies.paymentPolicyId(), forceOverwrite);
+        policyFieldChanged |= applyPolicyField(policies, "returnPolicyId",
+                fallbackPolicies.returnPolicyId(), forceOverwrite);
+        if (policyFieldChanged) {
+            if (policiesCreated) {
+                payload.put("listingPolicies", policies);
+            }
+            changed = true;
+        }
+        return changed;
+    }
+
+    private static boolean applyPolicyField(JSONObject policies, String key, String target, boolean forceOverwrite) {
+        if (!hasText(target)) {
+            return false;
+        }
+        String trimmedTarget = target.trim();
+        String current = policies.getString(key);
+        if (!hasText(current) || (forceOverwrite && !trimmedTarget.equals(current.trim()))) {
+            policies.put(key, trimmedTarget);
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
     }
 
     private static boolean offerPriceMatches(JSONObject offer, BigDecimal targetPrice, String currency) {

@@ -588,9 +588,9 @@ class EbayListingManageServiceTest {
         service.runRebindDecoupled(50L, 0, false, List.of(), new AtomicBoolean());
 
         verify(sell).updateInventoryItemQuantity(eq("SKU-40"), eq(1), anyString());
-        verify(sell).updateOfferPriceAndQuantity(eq("OF-40"), eq(new BigDecimal("188.50")), anyString(), eq(1), anyString());
+        verify(sell).updateOfferPriceAndQuantity(eq("OF-40"), eq(new BigDecimal("188.50")), anyString(), eq(1), anyString(), any(), eq(false));
         verify(sell).updateInventoryItemQuantity(eq("SKU-41"), eq(0), anyString());
-        verify(sell).updateOfferPriceAndQuantity(eq("OF-41"), eq(new BigDecimal("195.00")), anyString(), eq(0), anyString());
+        verify(sell).updateOfferPriceAndQuantity(eq("OF-41"), eq(new BigDecimal("195.00")), anyString(), eq(0), anyString(), any(), eq(false));
         verify(trading).endItems(List.of("407416907899"));
         verify(sell).publishOfferByInventoryItemGroup(eq(groupKey), any());
         verify(trading, never()).relistFixedPriceItem(anyString());
@@ -705,6 +705,86 @@ class EbayListingManageServiceTest {
         verify(trading, never()).endItems(anyList());
         verify(sell, never()).publishOfferByInventoryItemGroup(anyString(), any());
         verify(taskMapper).updateTaskFailed(eq(53L), org.mockito.ArgumentMatchers.contains("失败 1"));
+    }
+
+    @Test
+    void rebindDecoupledRetriesWithForcedPolicyRefreshOn25007AndBackfillsExtraGroupSku() {
+        SellerListing decoupled = new SellerListing(
+                "407419054690", "Nike Dunk DJ7952-001", null, "Active",
+                Instant.now(), Instant.now().plusSeconds(86400), "P1D", 0,
+                "Athletic Shoes", null, "FixedPriceItem", "407333465617", null, null, "HK",
+                List.of(new ListingVariation("SKU-1", "8.5", new BigDecimal("921.65"), 1, 0)));
+        when(trading.getItem("407419054690")).thenReturn(decoupled);
+
+        // Simulate multi-hop relist: listingId in DB is ancestor 407282096501 (ended), resolved via SKU fallback.
+        EbayListingDO oldRow = new EbayListingDO();
+        oldRow.setSku("SKU-1");
+        oldRow.setOfferId("OF-1");
+        oldRow.setListingId("407282096501");
+        oldRow.setStyleId("DJ7952-001");
+        oldRow.setRegion("hk");
+        oldRow.setStatus("ended");
+        when(listingMapper.selectBySkus(List.of("SKU-1"))).thenReturn(List.of(oldRow));
+        when(listingMapper.selectByListingIds(List.of("407282096501"))).thenReturn(List.of(oldRow));
+
+        String groupKey = EbayListingFactory.inventoryGroupKey("DJ7952-001",
+                cn.ken.shoes.model.ebay.EbayListingRegion.HK);
+        when(sell.getInventoryItemGroup(groupKey)).thenReturn(java.util.Optional.of(
+                com.alibaba.fastjson.JSON.parseObject("{\"variantSKUs\":[\"SKU-1\",\"SKU-EXTRA\"]}")));
+        when(sell.getOffer("OF-1")).thenReturn(com.alibaba.fastjson.JSON.parseObject(
+                "{\"offerId\":\"OF-1\",\"status\":\"UNPUBLISHED\"}"));
+        when(sell.getOffersBySku("SKU-EXTRA")).thenReturn(List.of(
+                com.alibaba.fastjson.JSON.parseObject("{\"offerId\":\"OF-EXTRA\",\"marketplaceId\":\"EBAY_US\"}")));
+        when(trading.endItems(List.of("407419054690"))).thenReturn(List.of(
+                new EbayTradingApiClient.EndItemResult("407419054690", true, false, null)));
+        when(sell.publishOfferByInventoryItemGroup(eq(groupKey), any()))
+                .thenThrow(new EbayApiException("eBay API request failed (HTTP 400): 25007: invalid data in the associated Fulfillment policy"))
+                .thenReturn("407999888777");
+
+        service.runRebindDecoupled(54L, 0, false, List.of("407419054690"), new AtomicBoolean());
+
+        verify(sell).updateOfferPriceAndQuantity(eq("OF-1"), eq(new BigDecimal("921.65")), anyString(), eq(1), anyString(), any(), eq(false));
+        verify(sell).updateOfferPriceAndQuantity(eq("OF-EXTRA"), eq(null), eq(null), eq(null), anyString(), any(), eq(false));
+        verify(sell).updateOfferPriceAndQuantity(eq("OF-1"), eq(null), eq(null), eq(null), anyString(), any(), eq(true));
+        verify(sell).updateOfferPriceAndQuantity(eq("OF-EXTRA"), eq(null), eq(null), eq(null), anyString(), any(), eq(true));
+        verify(listingMapper).relinkListing("407282096501", "407999888777");
+        verify(trading, never()).relistFixedPriceItem(anyString());
+        verify(taskMapper).updateTaskStatus(54L, "success");
+    }
+
+    @Test
+    void rebindDecoupledAutoRestoresEndedListingWhenRepublishFails() {
+        SellerListing decoupled = new SellerListing(
+                "407416907899", "Nike Dunk DD1391-100", null, "Active",
+                Instant.now(), Instant.now().plusSeconds(86400), "P1D", 0,
+                "Shoes", null, "FixedPriceItem", "407200000001", null, null, "HK",
+                List.of(new ListingVariation("SKU-40", "7", new BigDecimal("188.50"), 1, 0)));
+        when(trading.getSellerListings(any(), any(), eq(1))).thenReturn(
+                new EbayTradingApiClient.SellerListingPage(1, 1, 1, List.of(decoupled)));
+        EbayListingDO m40 = new EbayListingDO();
+        m40.setSku("SKU-40"); m40.setOfferId("OF-40"); m40.setListingId("407416907899");
+        m40.setStyleId("DD1391-100"); m40.setRegion("hk"); m40.setStatus("active");
+        when(listingMapper.selectByListingIds(anyList())).thenReturn(List.of(m40));
+        when(listingMapper.selectActive()).thenReturn(List.of(m40));
+        String groupKey = EbayListingFactory.inventoryGroupKey("DD1391-100",
+                cn.ken.shoes.model.ebay.EbayListingRegion.HK);
+        when(sell.getInventoryItemGroup(groupKey)).thenReturn(java.util.Optional.of(new com.alibaba.fastjson.JSONObject()));
+        when(sell.getOffer("OF-40")).thenReturn(com.alibaba.fastjson.JSON.parseObject(
+                "{\"offerId\":\"OF-40\",\"status\":\"UNPUBLISHED\"}"));
+        when(trading.endItems(List.of("407416907899"))).thenReturn(List.of(
+                new EbayTradingApiClient.EndItemResult("407416907899", true, false, null)));
+        when(sell.publishOfferByInventoryItemGroup(eq(groupKey), any()))
+                .thenThrow(new EbayApiException("HTTP 400: 25002: missing Style"));
+        when(trading.relistFixedPriceItem("407416907899")).thenReturn("407888777666");
+
+        service.runRebindDecoupled(55L, 0, false, List.of(), new AtomicBoolean());
+
+        verify(trading).relistFixedPriceItem("407416907899");
+        verify(taskMapper).updateTaskFailed(eq(55L), org.mockito.ArgumentMatchers.contains("失败 1"));
+        ArgumentCaptor<TaskItemDO> captor = ArgumentCaptor.forClass(TaskItemDO.class);
+        verify(taskItemMapper, atLeastOnce()).insert(captor.capture());
+        assertThat(captor.getAllValues().stream().map(TaskItemDO::getOperateResult))
+                .anyMatch(r -> r != null && r.contains("已自动恢复原刊登，新编号 407888777666"));
     }
 
     @Test

@@ -930,7 +930,8 @@ public class EbayListingManageService {
     // ==================== 修复脱钩刊登 ====================
 
     private record RebindCandidate(String itemId, String relinkFromId, String groupKey, boolean isGroup,
-                                   boolean offerNeedsWithdraw, List<EbayListingDO> own, SellerListing liveListing) {
+                                   List<String> groupVariantSkus, boolean offerNeedsWithdraw,
+                                   List<EbayListingDO> own, SellerListing liveListing) {
     }
 
     /**
@@ -1061,6 +1062,13 @@ public class EbayListingManageService {
                         relinkFrom = parentId.trim();
                     }
                 }
+                if ((own == null || own.isEmpty()) && live != null) {
+                    List<EbayListingDO> bySku = resolveEndedMappingByLiveSkus(live);
+                    if (!bySku.isEmpty()) {
+                        own = bySku;
+                        relinkFrom = bySku.get(0).getListingId().trim();
+                    }
+                }
             }
             if (own != null && !own.isEmpty()) {
                 resolvedOwn.put(itemId, own);
@@ -1130,8 +1138,11 @@ public class EbayListingManageService {
 
             // 用 Inventory API 核验是否真脱钩，以及商品组/offer 是否存在（0 Trading 额度）
             boolean isGroup;
+            List<String> groupVariantSkus;
             try {
-                isGroup = sellClient.getInventoryItemGroup(groupKey).isPresent();
+                Optional<JSONObject> groupOpt = sellClient.getInventoryItemGroup(groupKey);
+                isGroup = groupOpt.isPresent();
+                groupVariantSkus = extractVariantSkus(groupOpt.orElse(null));
             } catch (RuntimeException e) {
                 failed++;
                 recordEnd(taskId, itemId, own, "核验商品组失败(" + safeError(e) + ")");
@@ -1195,7 +1206,7 @@ public class EbayListingManageService {
                 recordEnd(taskId, itemId, own, "确认脱钩(演练模式未改动，可重绑)");
             } else {
                 confirmed.add(new RebindCandidate(itemId, resolvedRelinkFrom.get(itemId), groupKey, isGroup,
-                        offerNeedsWithdraw, own, live));
+                        groupVariantSkus, offerNeedsWithdraw, own, live));
             }
             updateRebindProgress(taskId, candidatesCount, checked, progress, scanned, candidatesCount,
                     confirmedCount, rebound, skipped, failed);
@@ -1284,9 +1295,11 @@ public class EbayListingManageService {
                     continue;
                 }
                 String newItemId = null;
+                String recordedOfferOrItemId = null;
                 String resultText;
                 try {
                     newItemId = republishAfterEndForRebind(candidate);
+                    recordedOfferOrItemId = newItemId;
                     relink(candidate.relinkFromId(), newItemId);
                     updateSyncedLocalSnapshots(syncedSnapshots.getOrDefault(candidate.itemId(), Map.of()));
                     rebound++;
@@ -1294,13 +1307,19 @@ public class EbayListingManageService {
                 } catch (Exception e) {
                     failed++;
                     markEnded(candidate.itemId());
-                    resultText = "原刊登已下架，Inventory重发布失败(" + safeError(e) + ")";
-                    log.warn("修复脱钩下架后重发布失败, taskId:{}, oldItemId:{}, groupKey:{}",
-                            taskId, candidate.itemId(), candidate.groupKey(), e);
+                    String restoredId = tryRestoreEndedListing(candidate.itemId());
+                    if (notBlank(restoredId)) {
+                        recordedOfferOrItemId = restoredId;
+                        resultText = "原刊登已下架，Inventory重发布失败(" + safeError(e) + ")；已自动恢复原刊登，新编号 " + restoredId;
+                    } else {
+                        resultText = "原刊登已下架，Inventory重发布失败(" + safeError(e) + ")";
+                    }
+                    log.warn("修复脱钩下架后重发布失败, taskId:{}, oldItemId:{}, groupKey:{}, restoredId:{}",
+                            taskId, candidate.itemId(), candidate.groupKey(), restoredId, e);
                 }
                 TaskItemDO item = recordEnd(taskId, candidate.itemId(), candidate.own(), resultText);
-                if (newItemId != null && item != null) {
-                    item.setOfferId(newItemId);
+                if (recordedOfferOrItemId != null && item != null) {
+                    item.setOfferId(recordedOfferOrItemId);
                     taskItemMapper.updateById(item);
                 }
             }
@@ -1338,13 +1357,16 @@ public class EbayListingManageService {
         }
         String contentLanguage = properties.getDefaultContentLanguage();
         String currency = properties.getDefaultCurrency();
+        EbayProperties.ListingSettings policyDefaults = resolveRebindPolicies(candidate.own());
         Map<String, SyncedSnapshot> synced = new LinkedHashMap<>();
+        Set<String> coveredSkus = new LinkedHashSet<>();
         RuntimeException lastError = null;
         for (EbayListingDO mapping : candidate.own()) {
             if (!notBlank(mapping.getSku()) || !notBlank(mapping.getOfferId())) {
                 continue;
             }
             String sku = mapping.getSku().trim();
+            coveredSkus.add(sku);
             ListingVariation liveVar = liveBySku.get(sku);
             BigDecimal targetPrice = liveVar != null && liveVar.price() != null
                     && liveVar.price().compareTo(BigDecimal.ZERO) > 0
@@ -1358,9 +1380,9 @@ public class EbayListingManageService {
                 if (targetQty != null) {
                     sellClient.updateInventoryItemQuantity(sku, targetQty, contentLanguage);
                 }
-                if (targetPrice != null || targetQty != null) {
+                if (targetPrice != null || targetQty != null || policyDefaults != null) {
                     sellClient.updateOfferPriceAndQuantity(mapping.getOfferId().trim(), targetPrice, currency,
-                            targetQty, contentLanguage);
+                            targetQty, contentLanguage, policyDefaults, false);
                 }
                 synced.put(sku, new SyncedSnapshot(targetPrice, targetQty));
             } catch (RuntimeException e) {
@@ -1372,47 +1394,236 @@ public class EbayListingManageService {
         if (synced.isEmpty() && lastError != null) {
             throw lastError;
         }
+        if (candidate.isGroup() && policyDefaults != null && candidate.groupVariantSkus() != null) {
+            syncExtraGroupOffersPolicies(candidate, coveredSkus, policyDefaults, false);
+        }
         return synced;
     }
 
     private String republishAfterEndForRebind(RebindCandidate candidate) {
-        if (candidate.isGroup()) {
-            try {
-                String listingId = sellClient.publishOfferByInventoryItemGroup(candidate.groupKey(),
-                        properties.getDefaultMarketplaceId());
-                if (notBlank(listingId) && !listingId.equals(candidate.itemId())) {
-                    return listingId;
-                }
-                throw new IllegalStateException("publishOfferByInventoryItemGroup未返回新刊登号(" + listingId + ")");
-            } catch (RuntimeException e) {
-                if (isZeroQuantityPublishFailure(e)) {
-                    String retried = restockAndRepublish(candidate.itemId(), candidate.groupKey(), candidate.own());
-                    if (notBlank(retried)) {
-                        return retried;
-                    }
-                }
-                throw e;
-            }
-        }
-        EbayListingDO only = candidate.own().get(0);
         try {
-            String listingId = sellClient.publishOffer(only.getOfferId().trim());
-            if (notBlank(listingId) && !listingId.equals(candidate.itemId())) {
-                return listingId;
-            }
-            throw new IllegalStateException("publishOffer未返回新刊登号(" + listingId + ")");
+            return publishCandidateOnce(candidate);
         } catch (RuntimeException e) {
+            if (isPolicyPublishFailure(e)) {
+                EbayProperties.ListingSettings policyDefaults = resolveRebindPolicies(candidate.own());
+                if (policyDefaults != null) {
+                    log.info("修复脱钩重发布命中政策错误，强制刷新区域政策后重试, itemId:{}, groupKey:{}, err:{}",
+                            candidate.itemId(), candidate.groupKey(), safeError(e));
+                    refreshAllCandidatePolicies(candidate, policyDefaults);
+                    return publishCandidateWithZeroStockRetry(candidate);
+                }
+            }
             if (isZeroQuantityPublishFailure(e)) {
-                String lang = properties.getDefaultContentLanguage();
-                sellClient.updateInventoryItemQuantity(only.getSku().trim(), 1, lang);
-                sellClient.updateOfferQuantity(only.getOfferId().trim(), 1, lang);
-                String retried = sellClient.publishOffer(only.getOfferId().trim());
-                if (notBlank(retried) && !retried.equals(candidate.itemId())) {
+                String retried = retryPublishAfterZeroQuantity(candidate);
+                if (notBlank(retried)) {
                     return retried;
                 }
             }
             throw e;
         }
+    }
+
+    private String publishCandidateWithZeroStockRetry(RebindCandidate candidate) {
+        try {
+            return publishCandidateOnce(candidate);
+        } catch (RuntimeException e) {
+            if (isZeroQuantityPublishFailure(e)) {
+                String retried = retryPublishAfterZeroQuantity(candidate);
+                if (notBlank(retried)) {
+                    return retried;
+                }
+            }
+            throw e;
+        }
+    }
+
+    private String publishCandidateOnce(RebindCandidate candidate) {
+        if (candidate.isGroup()) {
+            String listingId = sellClient.publishOfferByInventoryItemGroup(candidate.groupKey(),
+                    properties.getDefaultMarketplaceId());
+            if (notBlank(listingId) && !listingId.equals(candidate.itemId())) {
+                return listingId;
+            }
+            throw new IllegalStateException("publishOfferByInventoryItemGroup未返回新刊登号(" + listingId + ")");
+        }
+        EbayListingDO only = candidate.own().get(0);
+        String listingId = sellClient.publishOffer(only.getOfferId().trim());
+        if (notBlank(listingId) && !listingId.equals(candidate.itemId())) {
+            return listingId;
+        }
+        throw new IllegalStateException("publishOffer未返回新刊登号(" + listingId + ")");
+    }
+
+    private String retryPublishAfterZeroQuantity(RebindCandidate candidate) {
+        if (candidate.isGroup()) {
+            return restockAndRepublish(candidate.itemId(), candidate.groupKey(), candidate.own());
+        }
+        EbayListingDO only = candidate.own().get(0);
+        String lang = properties.getDefaultContentLanguage();
+        sellClient.updateInventoryItemQuantity(only.getSku().trim(), 1, lang);
+        sellClient.updateOfferQuantity(only.getOfferId().trim(), 1, lang);
+        String retried = sellClient.publishOffer(only.getOfferId().trim());
+        return notBlank(retried) && !retried.equals(candidate.itemId()) ? retried : null;
+    }
+
+    private void refreshAllCandidatePolicies(RebindCandidate candidate, EbayProperties.ListingSettings policyDefaults) {
+        String contentLanguage = properties.getDefaultContentLanguage();
+        Set<String> coveredSkus = new LinkedHashSet<>();
+        for (EbayListingDO mapping : candidate.own()) {
+            if (!notBlank(mapping.getSku()) || !notBlank(mapping.getOfferId())) {
+                continue;
+            }
+            coveredSkus.add(mapping.getSku().trim());
+            try {
+                sellClient.updateOfferPriceAndQuantity(mapping.getOfferId().trim(), null, null, null,
+                        contentLanguage, policyDefaults, true);
+            } catch (RuntimeException e) {
+                log.warn("修复脱钩强制刷新offer政策失败, itemId:{}, offerId:{}, {}",
+                        candidate.itemId(), mapping.getOfferId(), safeError(e));
+            }
+        }
+        if (candidate.isGroup() && candidate.groupVariantSkus() != null) {
+            syncExtraGroupOffersPolicies(candidate, coveredSkus, policyDefaults, true);
+        }
+    }
+
+    private void syncExtraGroupOffersPolicies(RebindCandidate candidate, Set<String> coveredSkus,
+                                              EbayProperties.ListingSettings policyDefaults, boolean forceOverwrite) {
+        String contentLanguage = properties.getDefaultContentLanguage();
+        String marketplaceId = properties.getDefaultMarketplaceId();
+        for (String extraSku : candidate.groupVariantSkus()) {
+            if (!notBlank(extraSku) || coveredSkus.contains(extraSku.trim())) {
+                continue;
+            }
+            try {
+                List<JSONObject> offers = sellClient.getOffersBySku(extraSku.trim());
+                if (offers == null) {
+                    continue;
+                }
+                for (JSONObject offer : offers) {
+                    String offerId = offer == null ? null : offer.getString("offerId");
+                    String offerMarketplace = offer == null ? null : offer.getString("marketplaceId");
+                    if (!notBlank(offerId)) {
+                        continue;
+                    }
+                    if (notBlank(marketplaceId) && notBlank(offerMarketplace)
+                            && !marketplaceId.equalsIgnoreCase(offerMarketplace.trim())) {
+                        continue;
+                    }
+                    sellClient.updateOfferPriceAndQuantity(offerId.trim(), null, null, null,
+                            contentLanguage, policyDefaults, forceOverwrite);
+                }
+            } catch (RuntimeException e) {
+                log.warn("修复脱钩补齐组内额外SKU offer政策失败, itemId:{}, sku:{}, {}",
+                        candidate.itemId(), extraSku, safeError(e));
+            }
+        }
+    }
+
+    private String tryRestoreEndedListing(String endedItemId) {
+        try {
+            String restored = tradingClient.relistFixedPriceItem(endedItemId);
+            return notBlank(restored) ? restored.trim() : null;
+        } catch (RuntimeException restoreErr) {
+            log.warn("修复脱钩重发布失败后自动恢复原刊登失败, oldItemId:{}, {}", endedItemId, safeError(restoreErr));
+            return null;
+        }
+    }
+
+    private EbayProperties.ListingSettings resolveRebindPolicies(List<EbayListingDO> own) {
+        if (own == null || own.isEmpty()) {
+            return null;
+        }
+        EbayListingRegion region = EbayListingRegion.fromCode(own.get(0).getRegion());
+        EbayProperties.ListingSettings settings = properties.listingSettings(region);
+        if (settings == null) {
+            return null;
+        }
+        if (!notBlank(settings.merchantLocationKey()) && !notBlank(settings.fulfillmentPolicyId())
+                && !notBlank(settings.paymentPolicyId()) && !notBlank(settings.returnPolicyId())) {
+            return null;
+        }
+        return settings;
+    }
+
+    private static boolean isPolicyPublishFailure(Throwable e) {
+        String msg = e == null ? null : e.getMessage();
+        if (!notBlank(msg)) {
+            return false;
+        }
+        return msg.contains("25007") || msg.contains("25008") || msg.contains("25009")
+                || msg.contains("Fulfillment policy") || msg.contains("Payment policy")
+                || msg.contains("Return policy");
+    }
+
+    private static List<String> extractVariantSkus(JSONObject group) {
+        if (group == null) {
+            return List.of();
+        }
+        com.alibaba.fastjson.JSONArray arr = group.getJSONArray("variantSKUs");
+        if (arr == null || arr.isEmpty()) {
+            return List.of();
+        }
+        List<String> result = new ArrayList<>();
+        for (int i = 0; i < arr.size(); i++) {
+            String sku = arr.getString(i);
+            if (notBlank(sku)) {
+                result.add(sku.trim());
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    /**
+     * 多次 RelistFixedPriceItem 链式重上架（A -> B -> C）时，C 的 RelistParentID 是 B 而本地库里仍记录 A（ended）。
+     * 通过在售刊登里的 SKU 回查本地已结束映射：仅当所有命中的本地行唯一指向同一组、同一个已结束旧刊登号时才采用。
+     */
+    private List<EbayListingDO> resolveEndedMappingByLiveSkus(SellerListing live) {
+        Set<String> skus = new LinkedHashSet<>();
+        if (notBlank(live.sku())) {
+            skus.add(live.sku().trim());
+        }
+        for (ListingVariation v : live.variations()) {
+            if (notBlank(v.sku())) {
+                skus.add(v.sku().trim());
+            }
+        }
+        if (skus.isEmpty()) {
+            return List.of();
+        }
+        List<EbayListingDO> matched;
+        try {
+            matched = listingMapper.selectBySkus(new ArrayList<>(skus));
+        } catch (RuntimeException e) {
+            log.warn("修复脱钩按SKU回查本地映射失败, itemId:{}, {}", live.itemId(), safeError(e));
+            return List.of();
+        }
+        if (matched == null || matched.isEmpty()) {
+            return List.of();
+        }
+        Set<String> listingIds = new LinkedHashSet<>();
+        Set<String> groupKeys = new LinkedHashSet<>();
+        for (EbayListingDO row : matched) {
+            if (!notBlank(row.getListingId()) || "active".equalsIgnoreCase(row.getStatus())) {
+                return List.of();
+            }
+            String gk = safeGroupKey(row);
+            if (!notBlank(gk)) {
+                return List.of();
+            }
+            listingIds.add(row.getListingId().trim());
+            groupKeys.add(gk);
+        }
+        if (listingIds.size() != 1 || groupKeys.size() != 1) {
+            return List.of();
+        }
+        String oldListingId = listingIds.iterator().next();
+        List<EbayListingDO> full = listingMapper.selectByListingIds(List.of(oldListingId));
+        List<EbayListingDO> candidates = (full != null && !full.isEmpty()) ? full : matched;
+        if (candidates.stream().anyMatch(m -> "active".equalsIgnoreCase(m.getStatus()))) {
+            return List.of();
+        }
+        return candidates;
     }
 
     private JSONObject fetchFirstExistingOffer(List<EbayListingDO> withOffer) {
