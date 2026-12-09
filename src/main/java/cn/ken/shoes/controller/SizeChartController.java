@@ -5,6 +5,9 @@ import cn.ken.shoes.common.Result;
 import cn.ken.shoes.mapper.SizeChartMapper;
 import cn.ken.shoes.model.entity.SizeChartDO;
 import cn.ken.shoes.model.request.SizeChartUpdateRequest;
+import cn.ken.shoes.util.BrandUtil;
+import cn.ken.shoes.util.SizeConvertUtil;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import jakarta.annotation.Resource;
 import org.springframework.web.bind.annotation.*;
 
@@ -54,6 +57,9 @@ public class SizeChartController {
             return Result.buildError("品牌、性别、欧码、美码不能为空");
         }
         int rows = sizeChartMapper.insert(sizeChartDO);
+        if (rows > 0) {
+            refreshCache();
+        }
         return Result.buildSuccess(rows > 0);
     }
 
@@ -68,6 +74,9 @@ public class SizeChartController {
             return Result.buildError("原始主键不能为空");
         }
         int rows = sizeChartMapper.updateByOldKey(request);
+        if (rows > 0) {
+            refreshCache();
+        }
         return Result.buildSuccess(rows > 0);
     }
 
@@ -82,6 +91,15 @@ public class SizeChartController {
                 sizeChartDO.getGender(),
                 sizeChartDO.getEuSize(),
                 sizeChartDO.getUsSize());
+        if (rows > 0) {
+            refreshCache();
+        }
         return Result.buildSuccess(rows > 0);
+    }
+
+    private void refreshCache() {
+        List<SizeChartDO> all = sizeChartMapper.selectList(new QueryWrapper<>());
+        SizeConvertUtil.initCache(all);
+        BrandUtil.initCache(all);
     }
 }

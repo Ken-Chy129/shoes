@@ -545,6 +545,52 @@ class EbayListingTaxonomyServiceTest {
                 .containsEntry("US Shoe Size", List.of("10"));
     }
 
+    @Test
+    void routesConverseChuckAndOtherSeriesToSeparateSizeCharts() {
+        SizeChartDO other = new SizeChartDO();
+        other.setBrand("Converse");
+        other.setGender("MENS");
+        other.setEuSize("39");
+        other.setMenUSSize("6.5");
+        other.setWomenUSSize("8");
+
+        SizeChartDO chuck39 = new SizeChartDO();
+        chuck39.setBrand("Converse Chuck");
+        chuck39.setGender("MENS");
+        chuck39.setEuSize("39");
+        chuck39.setMenUSSize("6");
+        chuck39.setWomenUSSize("8");
+
+        SizeChartDO chuck395 = new SizeChartDO();
+        chuck395.setBrand("Converse Chuck");
+        chuck395.setGender("MENS");
+        chuck395.setEuSize("39.5");
+        chuck395.setMenUSSize("6.5");
+        chuck395.setWomenUSSize("8.5");
+
+        SizeConvertUtil.initCache(List.of(other, chuck39, chuck395));
+        when(client.getItemAspectsForCategory("0", "15709"))
+                .thenReturn(aspects("US Shoe Size"));
+
+        EbayProductMetadata chuckMeta = metadata();
+        chuckMeta.setBrand("Converse");
+        chuckMeta.setTitle("Converse Chuck Taylor All Star 70 Hi Sky High Farm Workwear");
+        chuckMeta.setGender("unisex");
+
+        assertThat(service.resolve("15709", "A03145C", chuckMeta, "EU", "39").aspects())
+                .containsEntry("US Shoe Size", List.of("6"));
+        assertThat(service.resolve("15709", "A03145C", chuckMeta, "EU", "39.5").aspects())
+                .containsEntry("US Shoe Size", List.of("6.5"));
+
+        EbayProductMetadata otherMeta = metadata();
+        otherMeta.setBrand("Converse");
+        otherMeta.setTitle("Converse Run Star Hike High 'White Black Gum'");
+        otherMeta.setGender("mens");
+
+        assertThat(service.resolve("15709", "166799C", otherMeta, "EU", "39").aspects())
+                .containsEntry("US Shoe Size", List.of("6.5"));
+    }
+
     private EbayProductMetadata metadata() {
         EbayProductMetadata metadata = new EbayProductMetadata();
         metadata.setTitle("Nike Dunk Low Retro White Black");

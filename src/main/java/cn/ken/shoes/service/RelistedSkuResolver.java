@@ -101,7 +101,7 @@ final class RelistedSkuResolver {
         EbayListingDO ended = endedBySku.get(current.sku());
         if (ended != null) {
             return derived(current.sku(), ended.getStyleId().trim(), ended.getSize(),
-                    firstNonBlank(ended.getEuSize(), euSize(ended.getBrand(), ended.getSize())), ended.getTitle(),
+                    firstNonBlank(ended.getEuSize(), euSize(ended.getBrand(), ended.getSize(), ended.getTitle())), ended.getTitle(),
                     ended.getBrand());
         }
         EbayListingDO base = current.parentSku() == null ? null : byGroupKey.get(current.parentSku());
@@ -138,7 +138,7 @@ final class RelistedSkuResolver {
         if (size == null) {
             return null;
         }
-        String euSize = euSize(brand, size);
+        String euSize = euSize(brand, size, title);
         return euSize == null ? null : derived(sku, styleId, size, euSize, title, brand);
     }
 
@@ -180,7 +180,7 @@ final class RelistedSkuResolver {
         return table;
     }
 
-    private static String euSize(String brand, String size) {
+    private static String euSize(String brand, String size, String title) {
         if (size == null || size.isBlank()) {
             return null;
         }
@@ -191,7 +191,7 @@ final class RelistedSkuResolver {
         if (!value.startsWith("USM") && !value.startsWith("USW")) {
             return null;
         }
-        String eu = SizeConvertUtil.getKcEuSizeFromUs(brand, value.substring(0, 3), value.substring(3));
+        String eu = SizeConvertUtil.getKcEuSizeFromUs(brand, value.substring(0, 3), value.substring(3), null, title);
         return eu == null || eu.isBlank() ? null : eu.trim();
     }
 

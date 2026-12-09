@@ -19,6 +19,9 @@ import java.util.Map;
 @Slf4j
 public class SizeConvertUtil {
 
+    public static final String CONVERSE_BRAND = "Converse";
+    public static final String CONVERSE_CHUCK_BRAND = "Converse Chuck";
+
     /**
      * 缓存Map，key: stockxBrand:gender:usSize，value: euSize
      */
@@ -64,22 +67,27 @@ public class SizeConvertUtil {
             String menUSSize = sizeChart.getMenUSSize();
             String womenUSSize = sizeChart.getWomenUSSize();
 
-            // 本性别尺码：女款行的 us_size 多数填的是男码，女码要取 women_us_size
-            String ownUsSize = Gender.WOMENS.name().equals(gender) ? firstNonBlank(womenUSSize, usSize)
-                    : Gender.MENS.name().equals(gender) ? firstNonBlank(menUSSize, usSize)
-                    : usSize;
-            if (isPresent(ownUsSize)) {
-                STOCKX_SIZE_CACHE.put(buildKey(stockxBrand, gender, ownUsSize), euSize);
-            }
+            // Converse Chuck 在表里 stockx_brand 留空（避免污染 BrandUtil），但 StockX 转换仍按 Converse Chuck 建索引
+            String stockxKeyBrand = isPresent(stockxBrand) ? stockxBrand
+                    : (CONVERSE_CHUCK_BRAND.equalsIgnoreCase(kcBrand) ? CONVERSE_CHUCK_BRAND : null);
+            if (isPresent(stockxKeyBrand)) {
+                // 本性别尺码：女款行的 us_size 多数填的是男码，女码要取 women_us_size
+                String ownUsSize = Gender.WOMENS.name().equals(gender) ? firstNonBlank(womenUSSize, usSize)
+                        : Gender.MENS.name().equals(gender) ? firstNonBlank(menUSSize, usSize)
+                        : usSize;
+                if (isPresent(ownUsSize)) {
+                    STOCKX_SIZE_CACHE.put(buildKey(stockxKeyBrand, gender, ownUsSize), euSize);
+                }
 
-            // 跨性别列只作兜底，不覆盖本性别行
-            if (menUSSize != null && !menUSSize.isEmpty()) {
-                String key = buildKey(stockxBrand, Gender.MENS.name(), menUSSize);
-                STOCKX_SIZE_CACHE.putIfAbsent(key, euSize);
-            }
-            if (womenUSSize != null && !womenUSSize.isEmpty()) {
-                String key = buildKey(stockxBrand, Gender.WOMENS.name(), womenUSSize);
-                STOCKX_SIZE_CACHE.putIfAbsent(key, euSize);
+                // 跨性别列只作兜底，不覆盖本性别行
+                if (menUSSize != null && !menUSSize.isEmpty()) {
+                    String key = buildKey(stockxKeyBrand, Gender.MENS.name(), menUSSize);
+                    STOCKX_SIZE_CACHE.putIfAbsent(key, euSize);
+                }
+                if (womenUSSize != null && !womenUSSize.isEmpty()) {
+                    String key = buildKey(stockxKeyBrand, Gender.WOMENS.name(), womenUSSize);
+                    STOCKX_SIZE_CACHE.putIfAbsent(key, euSize);
+                }
             }
 
             // Dunk品牌 cmSize -> euSize
@@ -91,6 +99,14 @@ public class SizeConvertUtil {
     }
 
     /**
+     * 判断是否为 Converse Chuck 系列（品牌为 Converse 且标题包含 Chuck，忽略大小写）。
+     */
+    public static boolean isConverseChuck(String brand, String title) {
+        return brand != null && CONVERSE_BRAND.equalsIgnoreCase(brand.trim())
+                && title != null && title.toLowerCase(Locale.ROOT).contains("chuck");
+    }
+
+    /**
      * 根据品牌和尺码获取欧码
      *
      * @param brand 品牌名
@@ -98,6 +114,13 @@ public class SizeConvertUtil {
      * @return 欧码，找不到返回null
      */
     public static String getStockXEuSize(String brand, String size) {
+        return getStockXEuSize(brand, size, null);
+    }
+
+    /**
+     * 根据品牌、尺码和商品标题获取欧码（Converse 标题含 Chuck 时使用 Converse Chuck 尺码表）。
+     */
+    public static String getStockXEuSize(String brand, String size, String title) {
         if (brand == null || size == null || size.isEmpty()) {
             return null;
         }
@@ -107,12 +130,14 @@ public class SizeConvertUtil {
         // StockX 女码形如 9.5W，尺码表里存的是不带 W 的数字
         String lookupSize = gender == Gender.WOMENS ? size.replace("W", "").trim() : size;
 
-        String key = buildKey(brand, gender.name(), lookupSize);
+        String effectiveBrand = resolveChartBrand(brand, title, gender.name());
+        String key = buildKey(effectiveBrand, gender.name(), lookupSize);
         String euSize = STOCKX_SIZE_CACHE.get(key);
 
         // 因为K和C对应Baby和Kids不好区分，这里提取性别时默认返回Baby，然后再兜底从Kids查询
         if (euSize == null && gender == Gender.BABY) {
-            String kidsKey = buildKey(brand, Gender.KIDS.name(), size);
+            String kidsBrand = resolveChartBrand(brand, title, Gender.KIDS.name());
+            String kidsKey = buildKey(kidsBrand, Gender.KIDS.name(), size);
             return STOCKX_SIZE_CACHE.get(kidsKey);
         }
 
@@ -145,6 +170,13 @@ public class SizeConvertUtil {
      * @return 美国码，找不到时返回 null
      */
     public static String getKcUsSize(String brand, String gender, String euSize) {
+        return getKcUsSize(brand, gender, euSize, null);
+    }
+
+    /**
+     * 根据 KC 品牌尺码表把欧码转换为指定性别的美国码（Converse 标题含 Chuck 时使用 Chuck 尺码表）。
+     */
+    public static String getKcUsSize(String brand, String gender, String euSize, String title) {
         if (brand == null || brand.isBlank() || euSize == null || euSize.isBlank()) {
             return null;
         }
@@ -152,7 +184,8 @@ public class SizeConvertUtil {
         if (normalizedGender == null) {
             return null;
         }
-        Map<String, List<SizeChartDO>> brandCharts = findBrandCharts(brand);
+        String effectiveBrand = resolveChartBrand(brand, title, normalizedGender);
+        Map<String, List<SizeChartDO>> brandCharts = findBrandCharts(effectiveBrand);
         if (brandCharts == null) {
             return null;
         }
@@ -184,18 +217,27 @@ public class SizeConvertUtil {
      * 只有单边尺码时返回原始单一美国码，避免改变单性别商品的既有行为。
      */
     public static String getKcUsSizeDisplay(String brand, String gender, String euSize) {
+        return getKcUsSizeDisplay(brand, gender, euSize, null);
+    }
+
+    /**
+     * 根据 KC 尺码表生成 eBay 兼容的男女合并尺码展示值（Converse 标题含 Chuck 时使用 Chuck 尺码表）。
+     */
+    public static String getKcUsSizeDisplay(String brand, String gender, String euSize, String title) {
         if (brand == null || brand.isBlank() || euSize == null || euSize.isBlank()) {
             return null;
         }
-        Map<String, List<SizeChartDO>> brandCharts = findBrandCharts(brand);
+        String normalizedGender = normalizeGender(gender);
+        String effectiveBrand = resolveChartBrand(brand, title, normalizedGender);
+        Map<String, List<SizeChartDO>> brandCharts = findBrandCharts(effectiveBrand);
         if (brandCharts == null) {
-            return getKcUsSize(brand, gender, euSize);
+            return getKcUsSize(brand, gender, euSize, title);
         }
 
         String normalizedEuSize = normalizeSize(euSize);
         String menSize = null;
         String womenSize = null;
-        for (SizeChartDO chart : preferredFirst(brandCharts, normalizeGender(gender))) {
+        for (SizeChartDO chart : preferredFirst(brandCharts, normalizedGender)) {
             if (!normalizedEuSize.equals(normalizeSize(chart.getEuSize()))) {
                 continue;
             }
@@ -211,7 +253,7 @@ public class SizeConvertUtil {
         if (isPresent(menSize) && isPresent(womenSize)) {
             return menSize.trim() + " Men/" + womenSize.trim() + " Women";
         }
-        return getKcUsSize(brand, gender, euSize);
+        return getKcUsSize(brand, gender, euSize, title);
     }
 
     /**
@@ -221,13 +263,21 @@ public class SizeConvertUtil {
      */
     public static String getKcUsSizeDisplayFromUs(String brand, String sizeSystem, String usSize,
                                                   String productGender) {
-        String euSize = getKcEuSizeFromUs(brand, sizeSystem, usSize, productGender);
+        return getKcUsSizeDisplayFromUs(brand, sizeSystem, usSize, productGender, null);
+    }
+
+    /**
+     * 根据 KC 尺码表把男码或女码输入转换为 eBay 男女合并尺码展示值（Converse 标题含 Chuck 时使用 Chuck 尺码表）。
+     */
+    public static String getKcUsSizeDisplayFromUs(String brand, String sizeSystem, String usSize,
+                                                  String productGender, String title) {
+        String euSize = getKcEuSizeFromUs(brand, sizeSystem, usSize, productGender, title);
         if (euSize == null) {
             return null;
         }
         String normalizedSystem = sizeSystem.trim().toUpperCase(Locale.ROOT);
         String display = getKcUsSizeDisplay(brand, isPresent(productGender) ? productGender
-                : "USM".equals(normalizedSystem) ? "men" : "women", euSize);
+                : "USM".equals(normalizedSystem) ? "men" : "women", euSize, title);
         return isPresent(display) ? display : usSize.trim();
     }
 
@@ -236,7 +286,7 @@ public class SizeConvertUtil {
      * 不知道商品性别时，按输入码制的性别（USM 男款、USW 女款）优先查。
      */
     public static String getKcEuSizeFromUs(String brand, String sizeSystem, String usSize) {
-        return getKcEuSizeFromUs(brand, sizeSystem, usSize, null);
+        return getKcEuSizeFromUs(brand, sizeSystem, usSize, null, null);
     }
 
     /**
@@ -245,6 +295,14 @@ public class SizeConvertUtil {
      */
     public static String getKcEuSizeFromUs(String brand, String sizeSystem, String usSize,
                                            String productGender) {
+        return getKcEuSizeFromUs(brand, sizeSystem, usSize, productGender, null);
+    }
+
+    /**
+     * 根据 KC 尺码表把男码或女码输入反查为对应欧码（Converse 标题含 Chuck 时使用 Chuck 尺码表）。
+     */
+    public static String getKcEuSizeFromUs(String brand, String sizeSystem, String usSize,
+                                           String productGender, String title) {
         if (brand == null || brand.isBlank() || sizeSystem == null
                 || usSize == null || usSize.isBlank()) {
             return null;
@@ -253,13 +311,14 @@ public class SizeConvertUtil {
         if (!"USM".equals(normalizedSystem) && !"USW".equals(normalizedSystem)) {
             return null;
         }
-        Map<String, List<SizeChartDO>> brandCharts = findBrandCharts(brand);
-        if (brandCharts == null) {
-            return null;
-        }
         String preferredGender = normalizeGender(productGender);
         if (preferredGender == null) {
             preferredGender = "USM".equals(normalizedSystem) ? Gender.MENS.name() : Gender.WOMENS.name();
+        }
+        String effectiveBrand = resolveChartBrand(brand, title, preferredGender);
+        Map<String, List<SizeChartDO>> brandCharts = findBrandCharts(effectiveBrand);
+        if (brandCharts == null) {
+            return null;
         }
 
         String normalizedUsSize = normalizeSize(usSize);
@@ -276,6 +335,31 @@ public class SizeConvertUtil {
             return isPresent(chart.getEuSize()) ? chart.getEuSize().trim() : null;
         }
         return null;
+    }
+
+    /**
+     * Converse 且标题包含 Chuck 时优先路由到 "Converse Chuck" 成人尺码表；
+     * 仅当缓存中不存在 Converse Chuck 表，或查询童鞋/婴童且 Chuck 表无对应性别行时才回退到原品牌。
+     */
+    private static String resolveChartBrand(String brand, String title, String normalizedGender) {
+        if (!isConverseChuck(brand, title)) {
+            return brand;
+        }
+        Map<String, List<SizeChartDO>> chuckCharts = findBrandCharts(CONVERSE_CHUCK_BRAND);
+        if (chuckCharts == null) {
+            return brand;
+        }
+        if ((Gender.BABY.name().equals(normalizedGender) || Gender.KIDS.name().equals(normalizedGender))
+                && !hasGenderChart(chuckCharts, normalizedGender)) {
+            return brand;
+        }
+        return CONVERSE_CHUCK_BRAND;
+    }
+
+    private static boolean hasGenderChart(Map<String, List<SizeChartDO>> brandCharts, String normalizedGender) {
+        return brandCharts.entrySet().stream()
+                .anyMatch(entry -> normalizedGender.equals(normalizeGender(entry.getKey()))
+                        && entry.getValue() != null && !entry.getValue().isEmpty());
     }
 
     /** HashMap 遍历顺序不固定（女款行常排在男款行前），所以把指定性别的行显式放到最前。 */

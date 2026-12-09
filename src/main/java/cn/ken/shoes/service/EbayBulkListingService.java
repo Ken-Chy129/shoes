@@ -345,7 +345,7 @@ public class EbayBulkListingService {
                     : request.getAspects().getOrDefault("Department", List.of()).stream()
                     .findFirst().orElse(null);
             String kcEuSize = SizeConvertUtil.getKcEuSizeFromUs(
-                    request.getBrand(), sizeSystem, sizeValue, department);
+                    request.getBrand(), sizeSystem, sizeValue, department, request.getTitle());
             if (kcEuSize != null) {
                 return kcEuSize;
             }
@@ -353,7 +353,7 @@ public class EbayBulkListingService {
                     : request.getAspects().getOrDefault("US Shoe Size", List.of()).stream()
                     .findFirst().orElse(null);
             String eu = SizeConvertUtil.getStockXEuSize(
-                    request.getBrand(), singleGenderSize(us));
+                    request.getBrand(), singleGenderSize(us), request.getTitle());
             if (eu != null) {
                 return eu;
             }

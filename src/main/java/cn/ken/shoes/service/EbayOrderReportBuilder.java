@@ -351,7 +351,8 @@ public class EbayOrderReportBuilder {
         }
         boolean womens = title != null && title.trim().toUpperCase(Locale.ROOT).startsWith("(WMNS)");
         try {
-            return SizeConvertUtil.getKcEuSizeFromUs(brand, womens ? "USW" : "USM", usSize);
+            return SizeConvertUtil.getKcEuSizeFromUs(
+                    brand, womens ? "USW" : "USM", usSize, womens ? "women" : "men", title);
         } catch (RuntimeException e) {
             return null;
         }

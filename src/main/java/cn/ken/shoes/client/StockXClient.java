@@ -2162,7 +2162,11 @@ public class StockXClient {
                     brand = BrandUtil.extractStockXBrand(primaryCategory);
                 }
                 if (brand != null) {
-                    String euSize = SizeConvertUtil.getStockXEuSize(brand, size);
+                    String productTitle = product.getString("title");
+                    if (productTitle == null || productTitle.isBlank()) {
+                        productTitle = product.getString("model");
+                    }
+                    String euSize = SizeConvertUtil.getStockXEuSize(brand, size, productTitle);
                     if (euSize != null) {
                         item.put("euSize", euSize);
                     }

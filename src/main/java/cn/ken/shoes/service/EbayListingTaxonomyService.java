@@ -383,9 +383,9 @@ public class EbayListingTaxonomyService {
         }
         String combined = "EU".equals(sizeSystem)
                 ? SizeConvertUtil.getKcUsSizeDisplay(
-                        metadata.getBrand(), targetGender(department), sizeValue)
+                        metadata.getBrand(), targetGender(department), sizeValue, metadata.getTitle())
                 : SizeConvertUtil.getKcUsSizeDisplayFromUs(
-                        metadata.getBrand(), sizeSystem, sizeValue, targetGender(department));
+                        metadata.getBrand(), sizeSystem, sizeValue, targetGender(department), metadata.getTitle());
         return isCombinedSize(combined) ? combined : standard;
     }
 
@@ -399,7 +399,7 @@ public class EbayListingTaxonomyService {
         String targetGender = targetGender(department);
         if ("EU".equals(sizeSystem)) {
             return ebayUsSize(SizeConvertUtil.getKcUsSize(
-                    metadata.getBrand(), targetGender, sizeValue), department);
+                    metadata.getBrand(), targetGender, sizeValue, metadata.getTitle()), department);
         }
         boolean inputMatchesDepartment = ("USW".equals(sizeSystem) && "Women".equals(department))
                 || ("USM".equals(sizeSystem) && !"Women".equals(department));
@@ -407,9 +407,9 @@ public class EbayListingTaxonomyService {
             return sizeValue;
         }
         String euSize = SizeConvertUtil.getKcEuSizeFromUs(
-                metadata.getBrand(), sizeSystem, sizeValue, targetGender);
+                metadata.getBrand(), sizeSystem, sizeValue, targetGender, metadata.getTitle());
         String converted = ebayUsSize(SizeConvertUtil.getKcUsSize(
-                metadata.getBrand(), targetGender, euSize), department);
+                metadata.getBrand(), targetGender, euSize, metadata.getTitle()), department);
         return converted == null || converted.isBlank() ? sizeValue : converted;
     }
 
