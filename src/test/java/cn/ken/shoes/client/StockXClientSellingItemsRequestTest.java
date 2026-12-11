@@ -34,11 +34,37 @@ class StockXClientSellingItemsRequestTest {
     }
 
     @Test
+    void buildsSellerListingsRequestWithExplicitQuery() {
+        JSONObject request = StockXClient.buildSellingItemsRequest("CUSTODIAL", 1, "US");
+
+        assertThat(request.getString("operationName")).isEqualTo("SellerListings");
+        assertThat(request.get("extensions")).isNull();
+        String query = request.getString("query");
+        assertThat(query)
+                .contains("sellerListings(")
+                .contains("currency")
+                .contains("inventoryType")
+                .contains("flexIntakeOrder")
+                .contains("askServiceLevels")
+                .contains("primaryCategory");
+        JSONObject variables = request.getJSONObject("variables");
+        assertThat(variables.getInteger("pageSize")).isEqualTo(100);
+        assertThat(variables.getInteger("pageNumber")).isEqualTo(1);
+        assertThat(variables.getString("country")).isEqualTo("US");
+        assertThat(variables.getJSONObject("filters").getJSONObject("inventoryType")
+                .getJSONArray("in").toJavaList(String.class)).containsExactly("CUSTODIAL");
+        assertThat(variables.getJSONObject("filters").getJSONObject("listingStatus")
+                .getJSONArray("in").toJavaList(String.class)).containsExactly("ACTIVE", "ON_HOLD");
+    }
+
+    @Test
     void buildsSellerListingsSearchRequestByStyleId() {
         JSONObject request = StockXClient.buildSellingItemsSearchRequest(
                 "STANDARD", 2, "HK", "IF4396-104");
 
         assertThat(request.getString("operationName")).isEqualTo("SellerListings");
+        assertThat(request.get("extensions")).isNull();
+        assertThat(request.getString("query")).contains("query: $query");
         JSONObject variables = request.getJSONObject("variables");
         assertThat(variables.getString("query")).isEqualTo("IF4396-104");
         assertThat(variables.getInteger("pageSize")).isEqualTo(50);
@@ -50,8 +76,5 @@ class StockXClientSellingItemsRequestTest {
                 .getJSONArray("in").toJavaList(String.class)).containsExactly("ACTIVE");
         assertThat(variables.getJSONObject("filters").getJSONObject("listingType")
                 .getJSONArray("in").toJavaList(String.class)).containsExactly("VERIFIED");
-        assertThat(request.getJSONObject("extensions").getJSONObject("persistedQuery")
-                .getString("sha256Hash"))
-                .isEqualTo("0be46d884e6e6945514543ade66ea6f8c7d081bdd799623ac1d7b4e16348b733");
     }
 }

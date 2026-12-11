@@ -2058,7 +2058,7 @@ public class StockXClient {
     }
 
     /**
-     * 使用 persisted query 格式查询在售商品（区分库存类型）
+     * 使用显式 GraphQL query 查询在售商品（区分库存类型）
      */
     public JSONObject querySellingItemsByInventoryType(String inventoryType, Integer pageNumber) {
         return doQuerySellingItemsByInventoryType(inventoryType, pageNumber, buildViperHeaders(), "US", null);
@@ -2221,13 +2221,80 @@ public class StockXClient {
         return listings;
     }
 
-    private static JSONObject buildSellingItemsRequest(String inventoryType, Integer pageNumber, String country) {
+    /**
+     * 在售挂单显式 GraphQL 查询。
+     * StockX 会不定期下线旧的 SellerListings persistedQuery 哈希（返回 PersistedQueryNotFound），
+     * 因此直接传完整查询文本，覆盖挂单拉取、全量下架、自动压价与寄存改价所需字段。
+     */
+    private static final String SELLER_LISTINGS_QUERY = """
+            query SellerListings(
+              $filters: SellerListingFilters,
+              $pageSize: Int,
+              $pageNumber: Int,
+              $sort: SellerListingSortField,
+              $order: AscDescOrderInput,
+              $query: String,
+              $currencyCode: CurrencyCode!,
+              $country: String!,
+              $market: String!
+            ) {
+              viewer {
+                sellerListings(
+                  filters: $filters,
+                  pageSize: $pageSize,
+                  pageNumber: $pageNumber,
+                  sort: $sort,
+                  order: $order,
+                  query: $query
+                ) {
+                  pageInfo { hasNextPage }
+                  edges {
+                    node {
+                      id
+                      amount
+                      currency
+                      isExpired
+                      inventoryType
+                      associatedOrders {
+                        flexIntakeOrder {
+                          sources {
+                            type
+                            id
+                          }
+                        }
+                      }
+                      productVariant {
+                        id
+                        traits { size }
+                        sizeChart { displayOptions { size } }
+                        product {
+                          styleId
+                          model
+                          title
+                          primaryCategory
+                        }
+                        market(currencyCode: $currencyCode) {
+                          state(country: $country, market: $market) {
+                            askServiceLevels {
+                              standard { lowest { amount } }
+                              expressStandard { lowest { amount } }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """;
+
+    static JSONObject buildSellingItemsRequest(String inventoryType, Integer pageNumber, String country) {
         JSONObject requestJson = new JSONObject(true);
         requestJson.put("operationName", "SellerListings");
+        requestJson.put("query", SELLER_LISTINGS_QUERY);
 
         JSONObject variables = new JSONObject(true);
-        variables.put("skipGuidance", false);
-        variables.put("skipFlexEligible", true);
         variables.put("pageSize", 100);
         variables.put("sort", "CREATED_AT");
         variables.put("order", "DESC");
@@ -2247,13 +2314,6 @@ public class StockXClient {
         }
         variables.put("filters", filters);
         requestJson.put("variables", variables);
-
-        JSONObject extensions = new JSONObject(true);
-        JSONObject persistedQuery = new JSONObject(true);
-        persistedQuery.put("version", 1);
-        persistedQuery.put("sha256Hash", "ab3842937c803f03d6296570ef963b062e5b01d2e7695ccf3c7aff590a17abef");
-        extensions.put("persistedQuery", persistedQuery);
-        requestJson.put("extensions", extensions);
         return requestJson;
     }
 
@@ -2263,8 +2323,6 @@ public class StockXClient {
         JSONObject variables = requestJson.getJSONObject("variables");
         variables.put("pageSize", 50);
         variables.put("query", styleId);
-        requestJson.put("extensions", persistedQuery(
-                "0be46d884e6e6945514543ade66ea6f8c7d081bdd799623ac1d7b4e16348b733"));
         return requestJson;
     }
 
