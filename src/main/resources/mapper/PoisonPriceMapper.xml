@@ -3,13 +3,18 @@
 <mapper namespace="cn.ken.shoes.mapper.PoisonPriceMapper">
 
     <insert id="insertOverwrite">
-        insert into poison_price(model_no, eu_size, price, update_time) value (
+        insert into poison_price(model_no, eu_size, price, normal_price, lightning_price, update_time) value (
             #{modelNo},
             #{euSize},
             #{price},
+            #{normalPrice},
+            #{lightningPrice},
             #{updateTime}
         ) on duplicate key update
-            price = values(price)
+            price = values(price),
+            normal_price = values(normal_price),
+            lightning_price = values(lightning_price),
+            update_time = values(update_time)
     </insert>
 
     <delete id="deleteExpire">

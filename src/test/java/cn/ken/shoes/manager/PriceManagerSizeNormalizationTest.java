@@ -166,6 +166,79 @@ class PriceManagerSizeNormalizationTest {
                 .isInstanceOf(PoisonPriceUnavailableException.class);
     }
 
+    @Test
+    void externalSingleQueryUpgradesLegacyDbCacheOnceForChannelFields() throws Exception {
+        PriceManager manager = new PriceManager();
+        // 模拟启动时从数据库导入的旧缓存记录（无 normalPrice / lightningPrice，且 channelResolved=false）
+        manager.putModelNoPrice("FW2499", List.of(poisonPrice("FW2499", "36", 1659)));
+
+        java.util.concurrent.atomic.AtomicInteger queryCalls = new java.util.concurrent.atomic.AtomicInteger();
+        PoisonClient client = new PoisonClient() {
+            @Override
+            public java.util.Optional<List<PoisonPriceDO>> tryQueryPriceByModelNo(String modelNo) {
+                queryCalls.incrementAndGet();
+                PoisonPriceDO fresh = poisonPrice(modelNo, "36", 1659);
+                fresh.setNormalPrice(1659);
+                fresh.setLightningPrice(1899);
+                fresh.setChannelResolved(true);
+                return java.util.Optional.of(List.of(fresh));
+            }
+        };
+        setField(manager, "poisonClient", client);
+
+        List<PoisonPriceDO> first = manager.queryPriceForExternal("FW2499");
+        List<PoisonPriceDO> second = manager.queryPriceForExternal("FW2499");
+
+        assertThat(queryCalls.get()).isEqualTo(1);
+        assertThat(first).singleElement().satisfies(item -> {
+            assertThat(item.getPrice()).isEqualTo(1659);
+            assertThat(item.getNormalPrice()).isEqualTo(1659);
+            assertThat(item.getLightningPrice()).isEqualTo(1899);
+        });
+        assertThat(second).singleElement().satisfies(item -> {
+            assertThat(item.getNormalPrice()).isEqualTo(1659);
+            assertThat(item.getLightningPrice()).isEqualTo(1899);
+        });
+    }
+
+    @Test
+    void externalBatchQueryUpgradesLegacyDbCacheEntriesOnly() throws Exception {
+        PriceManager manager = new PriceManager();
+        manager.putModelNoPrice("LEGACY-1", List.of(poisonPrice("LEGACY-1", "42", 1000)));
+        PoisonPriceDO alreadyResolved = poisonPrice("READY-1", "42", 800);
+        alreadyResolved.setNormalPrice(800);
+        alreadyResolved.setChannelResolved(true);
+        manager.putModelNoPrice("READY-1", List.of(alreadyResolved));
+
+        java.util.List<List<String>> requestedBatches = new java.util.ArrayList<>();
+        PoisonClient client = new PoisonClient() {
+            @Override
+            public java.util.Optional<List<PoisonPriceDO>> tryBatchQueryPrice(List<String> modelNos) {
+                requestedBatches.add(List.copyOf(modelNos));
+                PoisonPriceDO upgraded = poisonPrice("LEGACY-1", "42", 980);
+                upgraded.setNormalPrice(980);
+                upgraded.setLightningPrice(1050);
+                upgraded.setChannelResolved(true);
+                return java.util.Optional.of(List.of(upgraded));
+            }
+        };
+        setField(manager, "poisonClient", client);
+
+        var result = manager.batchQueryPriceForExternal(List.of("LEGACY-1", "READY-1"));
+
+        assertThat(requestedBatches).containsExactly(List.of("LEGACY-1"));
+        assertThat(result.get("LEGACY-1")).singleElement().satisfies(item -> {
+            assertThat(item.getPrice()).isEqualTo(980);
+            assertThat(item.getNormalPrice()).isEqualTo(980);
+            assertThat(item.getLightningPrice()).isEqualTo(1050);
+        });
+        assertThat(result.get("READY-1")).singleElement().satisfies(item -> {
+            assertThat(item.getPrice()).isEqualTo(800);
+            assertThat(item.getNormalPrice()).isEqualTo(800);
+            assertThat(item.getLightningPrice()).isNull();
+        });
+    }
+
     private static PoisonPriceDO poisonPrice(String modelNo, String euSize, int price) {
         PoisonPriceDO item = new PoisonPriceDO();
         item.setModelNo(modelNo);

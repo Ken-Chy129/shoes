@@ -225,12 +225,16 @@ public class PriceManager {
      * 4. 对于形如 xxx/xxxx 的货号，先查前半部分，查不到再查后半部分
      */
     public void batchLoadPrices(Set<String> modelNos) {
+        batchLoadPrices(modelNos, false);
+    }
+
+    private void batchLoadPrices(Set<String> modelNos, boolean requireChannelResolution) {
         if (modelNos == null || modelNos.isEmpty()) {
             return;
         }
-        // 找出缓存中不存在的货号
+        // 找出缓存中不存在（或外部查价要求渠道拆分但当前仍是历史旧记录）的货号
         Set<String> missingModelNos = modelNos.stream()
-                .filter(modelNo -> CACHE.getIfPresent(modelNo) == null)
+                .filter(modelNo -> shouldLoadForQuery(modelNo, requireChannelResolution))
                 .collect(Collectors.toSet());
         if (missingModelNos.isEmpty()) {
             return;
@@ -242,7 +246,7 @@ public class PriceManager {
         for (String modelNo : missingModelNos) {
             if (modelNo.contains("/")) {
                 for (String part : modelNo.split("\\s*/\\s*")) {
-                    if (CACHE.getIfPresent(part) == null) {
+                    if (shouldLoadForQuery(part, requireChannelResolution)) {
                         allModelNos.add(part);
                     }
                 }
@@ -280,6 +284,29 @@ public class PriceManager {
         }
     }
 
+    private boolean shouldLoadForQuery(String modelNo, boolean requireChannelResolution) {
+        if (modelNo == null || modelNo.isBlank()) {
+            return false;
+        }
+        Map<String, PoisonPriceDO> cached = CACHE.getIfPresent(modelNo);
+        if (cached == null) {
+            return true;
+        }
+        return requireChannelResolution && needsChannelRefresh(cached);
+    }
+
+    private static boolean needsChannelRefresh(Map<String, PoisonPriceDO> sizePriceMap) {
+        return sizePriceMap != null
+                && !sizePriceMap.isEmpty()
+                && sizePriceMap.values().stream().noneMatch(PriceManager::hasChannelResolution);
+    }
+
+    private static boolean hasChannelResolution(PoisonPriceDO price) {
+        return price.isChannelResolved()
+                || price.getNormalPrice() != null
+                || price.getLightningPrice() != null;
+    }
+
     /** 强制绕过24小时缓存，调用当前得物价格主链路刷新指定货号。 */
     public void refreshPrices(Set<String> modelNos) {
         if (modelNos == null || modelNos.isEmpty()) {
@@ -304,6 +331,16 @@ public class PriceManager {
     public List<PoisonPriceDO> queryPriceForExternal(String modelNo) {
         try {
             Map<String, PoisonPriceDO> sizePriceMap = getCachedOrLoad(modelNo);
+            if (needsChannelRefresh(sizePriceMap)) {
+                try {
+                    Map<String, PoisonPriceDO> refreshed = loadPrice(modelNo);
+                    CACHE.put(modelNo, refreshed);
+                    sizePriceMap = refreshed;
+                } catch (PoisonPriceUnavailableException e) {
+                    log.warn("refresh legacy poison price for channel fields failed, using cached price, modelNo:{}",
+                            modelNo);
+                }
+            }
             return new ArrayList<>(sizePriceMap.values());
         } catch (PoisonPriceUnavailableException e) {
             log.error("queryPriceForExternal error, modelNo:{}", modelNo, e);
@@ -312,9 +349,15 @@ public class PriceManager {
     }
 
     public Map<String, List<PoisonPriceDO>> batchQueryPriceForExternal(List<String> modelNos) {
-        batchLoadPrices(new java.util.HashSet<>(modelNos));
+        if (modelNos == null || modelNos.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        batchLoadPrices(new java.util.LinkedHashSet<>(modelNos), true);
         Map<String, List<PoisonPriceDO>> result = new java.util.LinkedHashMap<>();
         for (String modelNo : modelNos) {
+            if (modelNo == null || modelNo.isBlank()) {
+                continue;
+            }
             Map<String, PoisonPriceDO> cached = CACHE.getIfPresent(modelNo);
             if (cached != null && !cached.isEmpty()) {
                 result.put(modelNo, new ArrayList<>(cached.values()));

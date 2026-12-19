@@ -114,11 +114,13 @@ CREATE TABLE poison_item
 -- -------------------------------------------
 CREATE TABLE poison_price
 (
-    id          BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '主键ID',
-    model_no    VARCHAR(128) NULL COMMENT '商品货号',
-    eu_size     VARCHAR(16)  NULL COMMENT '欧码尺码',
-    price       INT          NULL COMMENT '价格（单位：分）',
-    update_time DATE         NULL COMMENT '价格更新时间',
+    id              BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '主键ID',
+    model_no        VARCHAR(128) NULL COMMENT '商品货号',
+    eu_size         VARCHAR(16)  NULL COMMENT '欧码尺码',
+    price           INT          NULL COMMENT '普通发货与闪电直发最低价（单位：元）',
+    normal_price    INT          NULL COMMENT '普通发货最低价（单位：元）',
+    lightning_price INT          NULL COMMENT '闪电直发最低价（单位：元）',
+    update_time     DATE         NULL COMMENT '价格更新时间',
     CONSTRAINT poison_price_pk UNIQUE (model_no, eu_size)
 ) COMMENT '得物价格表';
 

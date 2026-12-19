@@ -44,9 +44,9 @@ curl -H 'api-token: <your_token>' \
 {
   "success": true,
   "data": [
-    { "modelNo": "JS4442", "euSize": "38", "price": 257, "updateTime": "2026-05-17T00:00:00.000+08:00" },
-    { "modelNo": "JS4442", "euSize": "41⅓", "price": 198, "updateTime": "2026-05-17T00:00:00.000+08:00" },
-    { "modelNo": "JS4442", "euSize": "42", "price": 221, "updateTime": "2026-05-17T00:00:00.000+08:00" }
+    { "modelNo": "JS4442", "euSize": "36", "price": 289, "normalPrice": null, "lightningPrice": 289, "updateTime": "2026-05-17T00:00:00.000+08:00" },
+    { "modelNo": "JS4442", "euSize": "38", "price": 217, "normalPrice": 217, "lightningPrice": 233, "updateTime": "2026-05-17T00:00:00.000+08:00" },
+    { "modelNo": "JS4442", "euSize": "42", "price": 221, "normalPrice": 221, "lightningPrice": null, "updateTime": "2026-05-17T00:00:00.000+08:00" }
   ]
 }
 ```
@@ -79,11 +79,11 @@ curl -X POST -H 'api-token: <your_token>' \
   "success": true,
   "data": {
     "JS4442": [
-      { "modelNo": "JS4442", "euSize": "38", "price": 257, "updateTime": "..." },
-      { "modelNo": "JS4442", "euSize": "42", "price": 221, "updateTime": "..." }
+      { "modelNo": "JS4442", "euSize": "38", "price": 217, "normalPrice": 217, "lightningPrice": 233, "updateTime": "..." },
+      { "modelNo": "JS4442", "euSize": "42", "price": 221, "normalPrice": 221, "lightningPrice": null, "updateTime": "..." }
     ],
     "DZ5485-612": [
-      { "modelNo": "DZ5485-612", "euSize": "40", "price": 489, "updateTime": "..." }
+      { "modelNo": "DZ5485-612", "euSize": "40", "price": 1665, "normalPrice": null, "lightningPrice": 1665, "updateTime": "..." }
     ]
   }
 }
@@ -103,5 +103,7 @@ curl -X POST -H 'api-token: <your_token>' \
 |---|---|---|
 | `modelNo` | String | 货号 |
 | `euSize` | String | EU 欧码 |
-| `price` | Integer | 最低出价（元） |
+| `price` | Integer | 普通发货与闪电直发最低出价（元） |
+| `normalPrice` | Integer | 普通发货最低出价（元），无该渠道报价时为 `null` |
+| `lightningPrice` | Integer | 闪电直发最低出价（元），无该渠道报价时为 `null` |
 | `updateTime` | Date | 价格获取时间 |

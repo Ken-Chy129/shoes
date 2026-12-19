@@ -303,7 +303,8 @@ public class PoisonClient {
                 return Optional.of(Collections.emptyList());
             }
             LocalDate oldestAcceptedDate = LocalDate.now().minusDays(3);
-            List<PoisonPriceDO> prices = new ArrayList<>();
+            long maxPriceInCents = PoisonSwitch.MAX_PRICE * 100L;
+            Map<String, PoisonPriceDO> mergedPrices = new LinkedHashMap<>();
             for (int i = 0; i < skuList.size(); i++) {
                 JSONObject item = skuList.getJSONObject(i);
                 Date updateTime = item.getDate("update_time");
@@ -316,28 +317,60 @@ public class PoisonClient {
                 if (modelNo == null || sizePrices == null) {
                     continue;
                 }
-                Set<String> seenSizes = new HashSet<>();
                 for (int j = 0; j < sizePrices.size(); j++) {
                     JSONObject sizePrice = sizePrices.getJSONObject(j);
-                    Long priceInCents = sizePrice.getLong("minprice");
+                    Integer minPrice = parsePriceYuan(sizePrice, "minprice", maxPriceInCents);
                     String euSize = ShoesUtil.getShoesSizeFrom(sizePrice.getString("size"));
-                    if (priceInCents == null || priceInCents <= 0
-                            || priceInCents > PoisonSwitch.MAX_PRICE * 100L
-                            || euSize == null || !seenSizes.add(euSize)) {
+                    if (minPrice == null || euSize == null) {
                         continue;
                     }
                     PoisonPriceDO price = new PoisonPriceDO();
                     price.setModelNo(modelNo);
                     price.setEuSize(euSize);
-                    price.setPrice((int) (priceInCents / 100));
+                    price.setPrice(minPrice);
+                    price.setNormalPrice(parsePriceYuan(sizePrice, "普通发货", maxPriceInCents));
+                    price.setLightningPrice(parsePriceYuan(sizePrice, "闪电直发", maxPriceInCents));
                     price.setUpdateTime(updateTime);
-                    prices.add(price);
+                    price.setChannelResolved(true);
+
+                    String key = modelNo + ":" + euSize;
+                    mergedPrices.merge(key, price, PoisonClient::mergeSameSizePrice);
                 }
             }
-            return Optional.of(prices);
+            return Optional.of(new ArrayList<>(mergedPrices.values()));
         } catch (Exception e) {
             return Optional.empty();
         }
+    }
+
+    private static Integer parsePriceYuan(JSONObject sizePrice, String fieldName, long maxPriceInCents) {
+        Long priceInCents = sizePrice.getLong(fieldName);
+        if (priceInCents == null || priceInCents <= 0 || priceInCents > maxPriceInCents) {
+            return null;
+        }
+        return (int) (priceInCents / 100);
+    }
+
+    private static PoisonPriceDO mergeSameSizePrice(PoisonPriceDO existing, PoisonPriceDO candidate) {
+        existing.setPrice(minNullable(existing.getPrice(), candidate.getPrice()));
+        existing.setNormalPrice(minNullable(existing.getNormalPrice(), candidate.getNormalPrice()));
+        existing.setLightningPrice(minNullable(existing.getLightningPrice(), candidate.getLightningPrice()));
+        if (candidate.getUpdateTime() != null
+                && (existing.getUpdateTime() == null || candidate.getUpdateTime().after(existing.getUpdateTime()))) {
+            existing.setUpdateTime(candidate.getUpdateTime());
+        }
+        existing.setChannelResolved(existing.isChannelResolved() || candidate.isChannelResolved());
+        return existing;
+    }
+
+    private static Integer minNullable(Integer first, Integer second) {
+        if (first == null) {
+            return second;
+        }
+        if (second == null) {
+            return first;
+        }
+        return Math.min(first, second);
     }
 
     // ========== Official POP B2B price API (implemented, disabled by default) ==========
@@ -547,6 +580,7 @@ public class PoisonClient {
                 price.setEuSize(metadata.euSize());
                 price.setPrice((int) (minBidPrice / 100));
                 price.setUpdateTime(queryTime);
+                price.setChannelResolved(true);
 
                 String key = metadata.modelNo() + ":" + metadata.euSize();
                 lowestPriceByModelAndSize.merge(key, price,
@@ -812,6 +846,7 @@ public class PoisonClient {
                     priceDO.setEuSize(euSize);
                     priceDO.setPrice((int) (minBidPrice / 100));
                     priceDO.setUpdateTime(new Date());
+                    priceDO.setChannelResolved(true);
                     prices.add(priceDO);
                 }
             }
