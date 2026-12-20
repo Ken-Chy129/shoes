@@ -4,6 +4,7 @@ import cn.hutool.core.lang.Pair;
 import cn.hutool.core.util.StrUtil;
 import cn.ken.shoes.ShoesContext;
 import cn.ken.shoes.client.StockXClient;
+import cn.ken.shoes.common.LightningPricePolicy;
 import cn.ken.shoes.common.ListingFetchMode;
 import cn.ken.shoes.common.PoisonPriceMode;
 import cn.ken.shoes.common.PriceDownType;
@@ -418,6 +419,8 @@ public class StockXService {
                 accountId, inventoryType, effectiveFetchMode);
         String unprofitableAction = TaskSwitch.getUnprofitableAction(
                 accountId, inventoryType, effectiveFetchMode);
+        LightningPricePolicy lightningPolicy = TaskSwitch.getLightningPolicy(
+                accountId, inventoryType, effectiveFetchMode);
         long taskStartTime = System.currentTimeMillis();
         int totalPriceDown = 0, totalSkip = 0;
 
@@ -519,9 +522,13 @@ public class StockXService {
 
             // ===== 仅预加载实际会进行得物比价的货号 =====
             Set<String> poisonPreloadStyles = collectPoisonPricePreloadStyles(
-                    batchItems, priceDownInput, processOutsideExcel);
+                    batchItems, priceDownInput, processOutsideExcel, lightningPolicy != null);
             if (!poisonPreloadStyles.isEmpty()) {
-                priceManager.batchLoadPrices(poisonPreloadStyles);
+                if (lightningPolicy != null) {
+                    priceManager.batchLoadChannelPrices(poisonPreloadStyles);
+                } else {
+                    priceManager.batchLoadPrices(poisonPreloadStyles);
+                }
             }
 
             // ===== 按 styleId:size 分组（跨页合并） =====
@@ -566,7 +573,8 @@ public class StockXService {
                     }
                     totalSkip += processProfitDrivenPriceDownGroup(taskId, accountId, inventoryType, effectiveFetchMode,
                             styleId, listings, account, PriceDownType.DEFAULT, 0, true,
-                            unprofitableAction, toPriceDown, listingToTaskInfo, toDelete, deleteToTaskInfo);
+                            unprofitableAction, lightningPolicy,
+                            toPriceDown, listingToTaskInfo, toDelete, deleteToTaskInfo);
                     continue;
                 }
 
@@ -581,10 +589,12 @@ public class StockXService {
                     continue;
                 }
 
-                if (config.type() != PriceDownType.DEFAULT) {
+                if (lightningPolicy != null || config.type() != PriceDownType.DEFAULT) {
+                    PriceDownType effectiveType = lightningPolicy != null ? PriceDownType.DEFAULT : config.type();
                     totalSkip += processProfitDrivenPriceDownGroup(taskId, accountId, inventoryType, effectiveFetchMode,
-                            styleId, listings, account, config.type(), config.minPrice(), false,
-                            unprofitableAction, toPriceDown, listingToTaskInfo, toDelete, deleteToTaskInfo);
+                            styleId, listings, account, effectiveType, config.minPrice(), false,
+                            unprofitableAction, lightningPolicy,
+                            toPriceDown, listingToTaskInfo, toDelete, deleteToTaskInfo);
                     continue;
                 }
 
@@ -2027,6 +2037,7 @@ public class StockXService {
                                                   int excelMinPrice,
                                                   boolean outsideExcel,
                                                   String unprofitableAction,
+                                                  LightningPricePolicy lightningPolicy,
                                                   List<Map<String, String>> toPriceDown,
                                                   Map<String, Pair<Long, String>> listingToTaskInfo,
                                                   List<String> toDelete,
@@ -2057,14 +2068,26 @@ public class StockXService {
             return listings.size();
         }
 
-        PoisonPriceMode priceMode = switch (priceDownType) {
-            case DEFAULT -> PoisonPriceMode.AUTO;
-            case POISON -> PoisonPriceMode.NORMAL;
-            case POISON_35 -> PoisonPriceMode.THREE_FIVE;
-        };
         Integer poisonPrice;
+        String missingPriceDelistReason = "待下架-得物无价";
         try {
-            poisonPrice = priceManager.getPoisonPriceOrThrow(styleId, euSize, priceMode);
+            if (lightningPolicy != null) {
+                LightningPricePolicy.Resolution resolution =
+                        priceManager.getLightningPoisonPriceOrThrow(styleId, euSize, lightningPolicy);
+                poisonPrice = resolution.status() == LightningPricePolicy.ResolutionStatus.RESOLVED
+                        ? resolution.costPrice()
+                        : null;
+                if (resolution.status() == LightningPricePolicy.ResolutionStatus.NO_LIGHTNING_PRICE) {
+                    missingPriceDelistReason = "待下架-得物无闪电价";
+                }
+            } else {
+                PoisonPriceMode priceMode = switch (priceDownType) {
+                    case DEFAULT -> PoisonPriceMode.AUTO;
+                    case POISON -> PoisonPriceMode.NORMAL;
+                    case POISON_35 -> PoisonPriceMode.THREE_FIVE;
+                };
+                poisonPrice = priceManager.getPoisonPriceOrThrow(styleId, euSize, priceMode);
+            }
         } catch (PoisonPriceUnavailableException e) {
             // 查价失败（限流/鉴权等）不等于得物无价：保持原价不下架，下一轮再比价。
             for (JSONObject listing : listings) {
@@ -2081,12 +2104,13 @@ public class StockXService {
                 String listingId = listing.getString("id");
                 toDelete.add(listingId);
                 deleteToTaskInfo.put(listingId, taskItemId);
-                updateTaskItemResult(taskItemId, "待下架-得物无价");
+                updateTaskItemResult(taskItemId, missingPriceDelistReason);
             }
             return 0;
         }
 
-        StockXFeeConfig fees = account.resolveFeeConfig(priceDownType);
+        StockXFeeConfig fees = account.resolveFeeConfig(
+                lightningPolicy != null ? PriceDownType.DEFAULT : priceDownType);
         int minExpectProfit = fees.getMinProfit();
         int floorPrice = Math.max(excelMinPrice, 0);
         listings.sort(Comparator.comparingInt(item -> item.getIntValue("amount")));
@@ -2144,13 +2168,14 @@ public class StockXService {
                                                        String inventoryType,
                                                        boolean processOutsideExcel) {
         return collectPoisonPricePreloadStyles(
-                batchItems, ShoesContext.getPriceDownMap(accountId, inventoryType), processOutsideExcel);
+                batchItems, ShoesContext.getPriceDownMap(accountId, inventoryType), processOutsideExcel, false);
     }
 
-    private static Set<String> collectPoisonPricePreloadStyles(
+    static Set<String> collectPoisonPricePreloadStyles(
             List<JSONObject> batchItems,
             Map<String, ShoesContext.PriceDownConfig> priceDownInput,
-            boolean processOutsideExcel) {
+            boolean processOutsideExcel,
+            boolean forcePoisonPrice) {
         Set<String> styleIds = new LinkedHashSet<>();
         for (JSONObject item : batchItems) {
             String styleId = item.getString("styleId");
@@ -2161,7 +2186,7 @@ public class StockXService {
             ShoesContext.PriceDownConfig config = priceDownInput.get(STR."\{styleId}:\{size}");
             boolean needsPoisonPrice = config == null
                     ? processOutsideExcel
-                    : !config.skip() && config.type() != PriceDownType.DEFAULT;
+                    : !config.skip() && (forcePoisonPrice || config.type() != PriceDownType.DEFAULT);
             if (needsPoisonPrice) {
                 styleIds.add(styleId);
             }

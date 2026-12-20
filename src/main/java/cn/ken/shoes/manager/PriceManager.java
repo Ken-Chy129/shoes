@@ -1,6 +1,7 @@
 package cn.ken.shoes.manager;
 
 import cn.ken.shoes.ShoesContext;
+import cn.ken.shoes.common.LightningPricePolicy;
 import cn.ken.shoes.common.PoisonPriceMode;
 import cn.ken.shoes.client.PoisonClient;
 import cn.ken.shoes.exception.PoisonPriceUnavailableException;
@@ -76,8 +77,38 @@ public class PriceManager {
         return toSizeMap(poisonPriceDOList);
     }
 
+    /**
+     * 仅通过支持渠道拆分的价格源加载单个货号价格；渠道源失败时抛出 {@link PoisonPriceUnavailableException}，
+     * 避免将无渠道字段的回退源误判为“无闪电价”。
+     */
+    @NonNull
+    public Map<String, PoisonPriceDO> loadChannelPrice(String modelNo) {
+        if (modelNo.contains("/")) {
+            String[] parts = modelNo.split("/", 2);
+            List<PoisonPriceDO> poisonPriceDOList = queryChannelOrThrow(parts[0].trim());
+            if (poisonPriceDOList.isEmpty()) {
+                poisonPriceDOList = queryChannelOrThrow(parts[1].trim());
+            }
+            return toSizeMap(poisonPriceDOList);
+        }
+
+        List<PoisonPriceDO> poisonPriceDOList = queryChannelOrThrow(modelNo);
+        if (poisonPriceDOList.isEmpty()) {
+            String altModelNo = toSalomonPoisonModelNo(modelNo);
+            if (altModelNo != null) {
+                poisonPriceDOList = queryChannelOrThrow(altModelNo);
+            }
+        }
+        return toSizeMap(poisonPriceDOList);
+    }
+
     private List<PoisonPriceDO> queryOrThrow(String modelNo) {
         return poisonClient.tryQueryPriceByModelNo(modelNo)
+                .orElseThrow(() -> new PoisonPriceUnavailableException(modelNo));
+    }
+
+    private List<PoisonPriceDO> queryChannelOrThrow(String modelNo) {
+        return poisonClient.tryQueryChannelPriceByModelNo(modelNo)
                 .orElseThrow(() -> new PoisonPriceUnavailableException(modelNo));
     }
 
@@ -153,6 +184,73 @@ public class PriceManager {
         return getSinglePoisonPrice(modelNo, euSize, mode);
     }
 
+    /**
+     * 按闪电压价规则解析得物成本价；查价接口失败抛出 {@link PoisonPriceUnavailableException}。
+     */
+    public LightningPricePolicy.Resolution getLightningPoisonPriceOrThrow(
+            String modelNo, String euSize, LightningPricePolicy policy) {
+        if (modelNo == null || euSize == null || policy == null) {
+            return new LightningPricePolicy.Resolution(LightningPricePolicy.ResolutionStatus.NO_MIN_PRICE, null);
+        }
+        if (modelNo.contains("/")) {
+            String[] parts = modelNo.split("\\s*/\\s*");
+            Integer bestPrice = null;
+            boolean sawNoLightningWithMinPrice = false;
+            PoisonPriceUnavailableException failure = null;
+            for (String part : parts) {
+                LightningPricePolicy.Resolution resolution;
+                try {
+                    resolution = getSingleLightningPoisonPrice(part, euSize, policy);
+                } catch (PoisonPriceUnavailableException e) {
+                    failure = e;
+                    continue;
+                }
+                if (resolution.status() == LightningPricePolicy.ResolutionStatus.RESOLVED
+                        && resolution.costPrice() != null) {
+                    if (bestPrice == null || resolution.costPrice() < bestPrice) {
+                        bestPrice = resolution.costPrice();
+                    }
+                } else if (resolution.status() == LightningPricePolicy.ResolutionStatus.NO_LIGHTNING_PRICE) {
+                    sawNoLightningWithMinPrice = true;
+                }
+            }
+            if (bestPrice != null) {
+                return new LightningPricePolicy.Resolution(LightningPricePolicy.ResolutionStatus.RESOLVED, bestPrice);
+            }
+            if (failure != null) {
+                throw failure;
+            }
+            return new LightningPricePolicy.Resolution(
+                    sawNoLightningWithMinPrice
+                            ? LightningPricePolicy.ResolutionStatus.NO_LIGHTNING_PRICE
+                            : LightningPricePolicy.ResolutionStatus.NO_MIN_PRICE,
+                    null);
+        }
+        return getSingleLightningPoisonPrice(modelNo, euSize, policy);
+    }
+
+    private LightningPricePolicy.Resolution getSingleLightningPoisonPrice(
+            String modelNo, String euSize, LightningPricePolicy policy) {
+        String normalizedEuSize = ShoesUtil.normalizeUnicodeFraction(euSize);
+        Integer specialPrice = ShoesContext.getSpecialPrice(modelNo, euSize);
+        if (specialPrice == null && !Objects.equals(euSize, normalizedEuSize)) {
+            specialPrice = ShoesContext.getSpecialPrice(modelNo, normalizedEuSize);
+        }
+        if (specialPrice != null) {
+            return new LightningPricePolicy.Resolution(LightningPricePolicy.ResolutionStatus.RESOLVED, specialPrice);
+        }
+        Map<String, PoisonPriceDO> sizePriceMap = CACHE.getIfPresent(modelNo);
+        if (sizePriceMap == null || needsChannelRefresh(sizePriceMap)) {
+            sizePriceMap = loadChannelPrice(modelNo);
+            CACHE.put(modelNo, sizePriceMap);
+        }
+        PoisonPriceDO priceDO = sizePriceMap.get(normalizedEuSize);
+        if (priceDO == null && !Objects.equals(euSize, normalizedEuSize)) {
+            priceDO = sizePriceMap.get(euSize);
+        }
+        return policy.resolve(priceDO);
+    }
+
     private Integer getSinglePoisonPrice(String modelNo, String euSize, PoisonPriceMode mode) {
         String normalizedEuSize = ShoesUtil.normalizeUnicodeFraction(euSize);
         Integer specialPrice = ShoesContext.getSpecialPrice(modelNo, euSize);
@@ -225,10 +323,19 @@ public class PriceManager {
      * 4. 对于形如 xxx/xxxx 的货号，先查前半部分，查不到再查后半部分
      */
     public void batchLoadPrices(Set<String> modelNos) {
-        batchLoadPrices(modelNos, false);
+        batchLoadPrices(modelNos, false, false);
     }
 
-    private void batchLoadPrices(Set<String> modelNos, boolean requireChannelResolution) {
+    /** 仅从支持渠道拆分的价格源批量预加载，供闪电压价等严禁回退无渠道源的场景使用。 */
+    public void batchLoadChannelPrices(Set<String> modelNos) {
+        batchLoadPrices(modelNos, true, true);
+    }
+
+    public void batchLoadPrices(Set<String> modelNos, boolean requireChannelResolution) {
+        batchLoadPrices(modelNos, requireChannelResolution, false);
+    }
+
+    private void batchLoadPrices(Set<String> modelNos, boolean requireChannelResolution, boolean strictChannelSource) {
         if (modelNos == null || modelNos.isEmpty()) {
             return;
         }
@@ -260,7 +367,10 @@ public class PriceManager {
         }
 
         // 批量查询所有子货号；查询失败时不写缓存（尤其不能写空 Map），后续按单货号懒加载再试。
-        Optional<List<PoisonPriceDO>> queried = poisonClient.tryBatchQueryPrice(new ArrayList<>(allModelNos));
+        List<String> queryList = new ArrayList<>(allModelNos);
+        Optional<List<PoisonPriceDO>> queried = strictChannelSource
+                ? poisonClient.tryBatchQueryChannelPrice(queryList)
+                : poisonClient.tryBatchQueryPrice(queryList);
         if (queried.isEmpty()) {
             log.warn("batchLoadPrices 得物查价失败，未写入缓存, count:{}", allModelNos.size());
             return;

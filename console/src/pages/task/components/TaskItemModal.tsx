@@ -210,6 +210,7 @@ const TaskItemModal: React.FC<TaskItemModalProps> = ({visible, taskId, onClose, 
             render: (value: number | null | undefined, record: TaskItemRecord) => formatOrderMoney(value, record.purchaseCurrencyCode)},
     ];
 
+    const isLightningPriceDown = taskType === 'lightning_price_down' || taskType === '闪电压价';
     const productColumns = [
         {
             title: '轮次',
@@ -264,19 +265,19 @@ const TaskItemModal: React.FC<TaskItemModalProps> = ({visible, taskId, onClose, 
             render: (price: number) => price ? `$${price}` : '-',
         },
         {
-            title: '毒价格',
+            title: isLightningPriceDown ? '采用成本价' : '毒价格',
             dataIndex: 'poisonPrice',
             key: 'poisonPrice',
-            width: 70,
+            width: isLightningPriceDown ? 90 : 70,
             render: (price: number) => price ? `¥${price}` : '-',
         },
-        {
+        ...(isLightningPriceDown ? [] : [{
             title: '3.5价格',
             dataIndex: 'poison35Price',
             key: 'poison35Price',
             width: 70,
             render: (price: number) => price ? `¥${price}` : '-',
-        },
+        }]),
         {
             title: '利润',
             dataIndex: 'profit35',
@@ -769,7 +770,7 @@ const TaskItemModal: React.FC<TaskItemModalProps> = ({visible, taskId, onClose, 
                             </Tooltip>;
                         } catch { return null; }
                     })()}
-                    {taskType === 'price_down' && round != null && (
+                    {(taskType === 'price_down' || taskType === 'lightning_price_down') && round != null && (
                         <span style={{color: '#1677ff', fontWeight: 500}}>第{round}轮</span>
                     )}
                     {taskType === 'extend_shipping' && attributes && (() => {

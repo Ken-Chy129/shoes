@@ -160,6 +160,24 @@ public class PoisonClient {
         return legacyPrices;
     }
 
+    /**
+     * 仅通过支持渠道拆分（普通发货/闪电直发）的价格源批量查价；不回退无渠道字段的 POP / legacy 源。
+     *
+     * @return 有值表示渠道价格源给出了可信结果（空集合即确认无价）；empty 表示渠道价格源技术失败，
+     * 调用方不得据此判定“无闪电价”或执行下架。
+     */
+    public Optional<List<PoisonPriceDO>> tryBatchQueryChannelPrice(List<String> modelNos) {
+        if (CollectionUtils.isEmpty(modelNos)) {
+            return Optional.of(Collections.emptyList());
+        }
+        Optional<List<PoisonPriceDO>> partnerPrices = batchQueryPriceByPartnerApi(modelNos);
+        if (partnerPrices.isEmpty()) {
+            log.warn("得物渠道查价源不可用，本次结果按查询失败处理（不回退无渠道源、不判无闪电价）, modelCount:{}, sample:{}",
+                    modelNos.size(), modelNos.subList(0, Math.min(5, modelNos.size())));
+        }
+        return partnerPrices;
+    }
+
     public List<PoisonPriceDO> queryPriceByModelNo(String modelNo) {
         return tryQueryPriceByModelNo(modelNo).orElse(Collections.emptyList());
     }
@@ -174,6 +192,21 @@ public class PoisonClient {
         }
         Optional<List<PoisonPriceDO>> result = tryBatchQueryPrice(List.of(modelNo));
         // 只有接口确认无价才进入无价名单；查询失败不能让货号一直被当成无价。
+        if (result.isPresent() && result.get().isEmpty()) {
+            ShoesContext.addNoPrice(modelNo);
+        }
+        return result;
+    }
+
+    /** @return empty 表示渠道价格源查询失败（不是无闪电价）；空集合表示确认无价或已在无价名单中。 */
+    public Optional<List<PoisonPriceDO>> tryQueryChannelPriceByModelNo(String modelNo) {
+        if (modelNo == null) {
+            return Optional.of(Collections.emptyList());
+        }
+        if (ShoesContext.isNoPrice(modelNo)) {
+            return Optional.of(Collections.emptyList());
+        }
+        Optional<List<PoisonPriceDO>> result = tryBatchQueryChannelPrice(List.of(modelNo));
         if (result.isPresent() && result.get().isEmpty()) {
             ShoesContext.addNoPrice(modelNo);
         }
@@ -580,7 +613,6 @@ public class PoisonClient {
                 price.setEuSize(metadata.euSize());
                 price.setPrice((int) (minBidPrice / 100));
                 price.setUpdateTime(queryTime);
-                price.setChannelResolved(true);
 
                 String key = metadata.modelNo() + ":" + metadata.euSize();
                 lowestPriceByModelAndSize.merge(key, price,
@@ -846,7 +878,6 @@ public class PoisonClient {
                     priceDO.setEuSize(euSize);
                     priceDO.setPrice((int) (minBidPrice / 100));
                     priceDO.setUpdateTime(new Date());
-                    priceDO.setChannelResolved(true);
                     prices.add(priceDO);
                 }
             }

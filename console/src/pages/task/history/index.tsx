@@ -615,14 +615,15 @@ const TaskPage = () => {
                     onSuccess: () => { message.success('货号搜索上架任务已创建'); setCreateModalVisible(false); queryTaskList(); setCreating(false); },
                     onError: () => { message.error('任务创建失败'); setCreating(false); },
                 });
-            } else if (createPlatform === 'stockx' && createTaskType === 'price_down') {
+            } else if (createPlatform === 'stockx' && (createTaskType === 'price_down' || createTaskType === 'lightning_price_down')) {
+                const isLightning = createTaskType === 'lightning_price_down';
                 const accountId = values.accountId;
                 const inventoryType = values.inventoryType || 'STANDARD';
                 const file = values.excelFile?.[0]?.originFileObj;
                 const startPriceDown = () => {
                     const hasExcel = !!file;
                     const listingFetchMode = hasExcel ? (values.listingFetchMode || 'all') : 'all';
-                    doPostRequest(TASK_API.STOCKX_START_EXCEL_PRICE_DOWN, {
+                    const payload: Record<string, any> = {
                         accountId, inventoryType, hasExcel,
                         interval: values.interval || 1800,
                         listingFetchMode,
@@ -630,14 +631,31 @@ const TaskPage = () => {
                             ? (listingFetchMode === 'all' && (values.processOutsideExcel || false))
                             : true,
                         unprofitableAction: values.unprofitableAction || 'markup',
-                    }, {
-                        onSuccess: () => { message.success('压价任务已创建'); setCreateModalVisible(false); queryTaskList(); },
+                    };
+                    if (isLightning) {
+                        payload.lightningDiffThreshold = values.lightningDiffThreshold ?? 50;
+                        payload.noLightningAction = values.noLightningAction || 'delist';
+                    }
+                    doPostRequest(isLightning ? TASK_API.STOCKX_START_LIGHTNING_PRICE_DOWN : TASK_API.STOCKX_START_EXCEL_PRICE_DOWN, payload, {
+                        onSuccess: () => { message.success(isLightning ? '闪电压价任务已创建' : '压价任务已创建'); setCreateModalVisible(false); queryTaskList(); },
                         onFinally: () => setCreating(false),
                     });
                 };
                 if (file) {
-                    doUploadRequestWithParams(TASK_API.STOCKX_UPLOAD_PRICE_DOWN_EXCEL, file, {accountId, inventoryType}, {
-                        onSuccess: startPriceDown,
+                    const uploadFetchMode = values.listingFetchMode || 'all';
+                    doUploadRequestWithParams(TASK_API.STOCKX_UPLOAD_PRICE_DOWN_EXCEL, file, {
+                        accountId,
+                        inventoryType,
+                        taskType: createTaskType,
+                        listingFetchMode: uploadFetchMode,
+                    }, {
+                        onSuccess: (res: any) => {
+                            if (res?.success === false) {
+                                setCreating(false);
+                                return;
+                            }
+                            startPriceDown();
+                        },
                         onError: () => { message.error('Excel上传失败'); setCreating(false); },
                     });
                 } else {
@@ -1177,20 +1195,27 @@ const TaskPage = () => {
                             setParamsModalVisible(true);
                         }}>参数</Button>
                     )}
-                    {record.taskType === 'price_down' && record.platform === 'stockx' && (
+                    {(record.taskType === 'price_down' || record.taskType === 'lightning_price_down') && record.platform === 'stockx' && (() => {
+                        try { return JSON.parse(record.params || '{}').hasExcel !== false; }
+                        catch { return true; }
+                    })() && (
                         <Button type="link" size="small" onClick={() => {
                             try {
                                 const p = JSON.parse(record.params || '{}');
-                                doGetRequest(TASK_API.STOCKX_PRICE_DOWN_EXCEL_DATA, {accountId: record.accountName, inventoryType: p.inventoryType || 'STANDARD'}, {
+                                const isLightning = record.taskType === 'lightning_price_down';
+                                doGetRequest(TASK_API.STOCKX_PRICE_DOWN_EXCEL_DATA, {taskId: record.id, accountId: record.accountName, inventoryType: p.inventoryType || 'STANDARD'}, {
                                     onSuccess: (res: any) => {
                                         setPreviewData(res.data || []);
-                                        setPreviewTitle(`${record.accountName} ${(p.inventoryType === 'CUSTODIAL' ? '寄存' : '现货')} 压价Excel`);
-                                        setPreviewColumns([
+                                        setPreviewTitle(`${record.accountName} ${(p.inventoryType === 'CUSTODIAL' ? '寄存' : '现货')} ${isLightning ? '闪电压价' : '压价'}Excel`);
+                                        const cols: any[] = [
                                             {title: '货号', dataIndex: 'styleId', key: 'styleId'},
                                             {title: '尺码', dataIndex: 'size', key: 'size'},
                                             {title: '最低价($)', dataIndex: 'minPrice', key: 'minPrice', render: (v: number) => v === -1 ? '跳过' : `$${v}`},
-                                            {title: '压价类型', dataIndex: 'priceDownType', key: 'priceDownType', render: (v: string) => ({default: '默认', poison: '得物', poison_35: '得物3.5'}[v] || v)},
-                                        ]);
+                                        ];
+                                        if (!isLightning) {
+                                            cols.push({title: '压价类型', dataIndex: 'priceDownType', key: 'priceDownType', render: (v: string) => ({default: '默认', poison: '得物', poison_35: '得物3.5'}[v] || v)});
+                                        }
+                                        setPreviewColumns(cols);
                                         setPreviewVisible(true);
                                     }
                                 });
@@ -1707,7 +1732,8 @@ const TaskPage = () => {
             </>;
         }
 
-        if (createPlatform === 'stockx' && createTaskType === 'price_down') {
+        if (createPlatform === 'stockx' && (createTaskType === 'price_down' || createTaskType === 'lightning_price_down')) {
+            const isLightning = createTaskType === 'lightning_price_down';
             return <>
                 <Form.Item name="inventoryType" label="库存类型" initialValue="STANDARD">
                     <Radio.Group>
@@ -1715,9 +1741,28 @@ const TaskPage = () => {
                         <Radio.Button value="CUSTODIAL">寄存</Radio.Button>
                     </Radio.Group>
                 </Form.Item>
+                {isLightning && (
+                    <>
+                        <Form.Item name="lightningDiffThreshold" label="闪电差价阈值" initialValue={50}
+                                   extra="闪电价 - minprice ≤ 阈值时按 minprice 压价，否则按闪电价压价">
+                            <InputNumber min={0} precision={0} style={{width: 140}} addonAfter="元"/>
+                        </Form.Item>
+                        <Form.Item name="noLightningAction" label="无闪电价操作" initialValue="delist"
+                                   extra="得物连 minprice 都没有时统一直接下架">
+                            <Radio.Group>
+                                <Radio.Button value="delist">下架</Radio.Button>
+                                <Radio.Button value="add_100">minprice + 100元</Radio.Button>
+                            </Radio.Group>
+                        </Form.Item>
+                    </>
+                )}
                 <Form.Item name="excelFile" label="压价Excel" valuePropName="fileList"
                            getValueFromEvent={(e: any) => e?.fileList}
-                           extra={<ExcelFieldHint
+                           extra={isLightning ? <ExcelFieldHint
+                               requiredFields={['货号', '尺码']}
+                               optionalFields={['最低价($)']}
+                               note="可选上传；最低价($)作为美元保底价保护线（填 -1 表示跳过），无需填写压价类型。"
+                           /> : <ExcelFieldHint
                                requiredFields={['货号', '尺码']}
                                optionalFields={['最低价($)', '压价类型']}
                                note="压价类型留空即“默认”，还可填写“得物”或“得物3.5”。"
@@ -1751,7 +1796,7 @@ const TaskPage = () => {
                     )}
                 </Form.Item>
                 <Form.Item name="unprofitableAction" label="不盈利操作" initialValue="markup"
-                           extra="作用于未上传Excel、Excel外商品，以及Excel中的“得物/得物3.5”类型">
+                           extra={isLightning ? '当按闪电规则算出的得物成本价不满足最低利润时执行' : '作用于未上传Excel、Excel外商品，以及Excel中的“得物/得物3.5”类型'}>
                     <Radio.Group>
                         <Radio.Button value="markup">加价$100</Radio.Button>
                         <Radio.Button value="delist">下架</Radio.Button>
@@ -1936,7 +1981,7 @@ const TaskPage = () => {
     const PARAM_LABELS: Record<string, string> = {
         inventoryType: '库存类型', keywords: '关键词', sorts: '排序方式',
         pageCount: '查询页数', searchType: '搜索类型', interval: '执行间隔',
-        maxListCount: '最大上架数', searchMode: '搜索方式', operation: '操作', inputCount: '输入行数', modelNoCount: '货号数', modelNoSearch: '货号搜索模式', modelNoSizeFilters: '指定尺码', listingFetchMode: '商品获取方式', processOutsideExcel: '处理Excel外商品', feeMonitorEnabled: '费率监控', merchantFeeRate: '手续费', minMerchantFee: '最低手续费', transferFeeRate: '转账费', unprofitableAction: '不盈利操作', delistMode: '下架类型', deleteMode: '撤销范围',
+        maxListCount: '最大上架数', searchMode: '搜索方式', operation: '操作', inputCount: '输入行数', modelNoCount: '货号数', modelNoSearch: '货号搜索模式', modelNoSizeFilters: '指定尺码', listingFetchMode: '商品获取方式', processOutsideExcel: '处理Excel外商品', feeMonitorEnabled: '费率监控', merchantFeeRate: '手续费', minMerchantFee: '最低手续费', transferFeeRate: '转账费', unprofitableAction: '不盈利操作', lightningDiffThreshold: '闪电差价阈值', noLightningAction: '无闪电价操作', delistMode: '下架类型', deleteMode: '撤销范围',
         orderTypes: '订单类型', shipmentTypes: '货运类型', soldStartTime: '售出开始时间', soldEndTime: '售出结束时间',
         region: '发货区域', marketplaceId: '站点', currency: '币种', merchantLocationKey: '发货地点', fulfillmentPolicyId: '物流政策',
         trigger: '触发方式', priceFormula: '上架价格公式', quantity: '每尺码数量', intervalHours: '自动间隔', priceMultiplier: '得物价格系数', priceAddition: '固定加价', defaultProfit: '默认目标盈利', freight: '运费', overrideCount: '单独设置货号数', agFreights: 'AG运费(≤35/≤39.5/≤44/≤47.5/其余)', nonAgFreights: '非AG运费(≤35/≤39.5/≤44/≤47.5/其余)', profitThreshold: '得物价阈值', profitLow: '≤阈值目标盈利', profitHigh: '>阈值目标盈利', adRateAdjust: '广告费率调整', leadMinSkuCount: '引流最少SKU数', leadProfit: '引流目标盈利', discountPercent: '活动折扣', sellerSharePercent: '卖家承担比例', sellerSubsidyRate: '卖家承担补贴率', ruleCount: '表格行数', scope: '刊登范围', viewDays: '浏览人数天数',
@@ -1972,6 +2017,8 @@ const TaskPage = () => {
         if (k === 'listingFetchMode') return v === 'excel_search' ? '按Excel货号搜索' : '全量扫描';
         if (k === 'searchType') return v === 'shoes' ? '鞋类' : '服饰';
         if (k === 'unprofitableAction') return v === 'markup' ? '加价$100' : '下架';
+        if (k === 'lightningDiffThreshold') return `¥${v}`;
+        if (k === 'noLightningAction') return v === 'add_100' ? 'minprice + 100元' : '下架';
         if (k === 'trigger') return v === 'scheduled' ? '自动触发' : '手动触发';
         if (k === 'intervalHours') return `${v}小时`;
         if (k === 'priceAddition' || k === 'defaultProfit' || k === 'freight' || k === 'profitThreshold'

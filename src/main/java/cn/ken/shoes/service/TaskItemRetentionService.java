@@ -35,7 +35,7 @@ public class TaskItemRetentionService {
     static final int MAX_BATCHES_PER_RUN = 100;
     private static final long PAUSE_BETWEEN_BATCHES_MS = 50;
 
-    static final List<String> ROUND_BASED_TYPES = List.of("price_down");
+    static final List<String> ROUND_BASED_TYPES = List.of("price_down", "lightning_price_down");
     static final List<String> TIME_BASED_TYPES = List.of("ebay_price_sync", "ebay_profit_price",
             "ebay_promo_profit_price");
 

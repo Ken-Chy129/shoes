@@ -40,7 +40,8 @@ public class PoisonPriceDO {
     private Date updateTime;
 
     /**
-     * 标记当前缓存对象已走过新版渠道解析（或回退价格源），用于区分启动时从数据库导入的历史无渠道旧记录。
+     * 标记当前缓存对象已走过支持渠道拆分（普通发货/闪电直发）的价格源解析，
+     * 用于区分启动时从数据库导入的历史旧记录或仅含最低价的无渠道回退源记录。
      */
     @ExcelIgnore
     @TableField(exist = false)

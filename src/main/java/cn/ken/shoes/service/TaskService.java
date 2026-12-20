@@ -170,6 +170,10 @@ public class TaskService {
         taskMapper.deleteById(taskId);
     }
 
+    public TaskDO getTaskById(Long taskId) {
+        return taskId == null ? null : taskMapper.selectById(taskId);
+    }
+
     public void cancelTaskById(Long taskId) {
         TaskDO task = taskMapper.selectById(taskId);
         if (task == null) {
@@ -237,15 +241,20 @@ public class TaskService {
 
         String key = accountName + ":" + inventoryType;
         switch (taskType) {
-            case "price_down" -> {
+            case "price_down", "lightning_price_down" -> {
+                Long activeTaskId = TaskSwitch.getExcelTaskId(accountName, inventoryType, fetchMode);
                 if (clearState) {
-                    if ("CUSTODIAL".equals(inventoryType)
-                            && !java.util.Objects.equals(task.getId(),
-                            TaskSwitch.getExcelTaskId(accountName, inventoryType, fetchMode))) {
+                    if (activeTaskId != null && !java.util.Objects.equals(task.getId(), activeTaskId)) {
                         return;
                     }
                     TaskSwitch.clearExcelState(accountName, inventoryType, fetchMode);
                 } else {
+                    if (!TaskDO.TaskStatusEnum.RUNNING.getCode().equals(task.getStatus())) {
+                        return;
+                    }
+                    if (activeTaskId != null && !java.util.Objects.equals(task.getId(), activeTaskId)) {
+                        return;
+                    }
                     TaskSwitch.cancelExcel(accountName, inventoryType, fetchMode);
                 }
             }

@@ -58,7 +58,7 @@ public class TaskInputSnapshotStore {
         this(Paths.get("files/task-input"));
     }
 
-    TaskInputSnapshotStore(Path root) {
+    public TaskInputSnapshotStore(Path root) {
         this.root = root.toAbsolutePath().normalize();
     }
 

@@ -1,5 +1,6 @@
 export const TASK_TYPE_LABELS: Record<string, string> = {
   price_down: '压价',
+  lightning_price_down: '闪电压价',
   listing: '搜索上架',
   model_search: '货号搜索上架',
   excel_delist: '下架',
@@ -47,6 +48,7 @@ export const EBAY_TASK_OPTIONS = [
 
 export const STOCKX_TASK_OPTIONS = [
   {label: TASK_TYPE_LABELS.price_down, value: 'price_down'},
+  {label: TASK_TYPE_LABELS.lightning_price_down, value: 'lightning_price_down'},
   {label: TASK_TYPE_LABELS.listing, value: 'listing'},
   {label: TASK_TYPE_LABELS.model_search, value: 'model_search'},
   {label: TASK_TYPE_LABELS.excel_delist, value: 'excel_delist'},

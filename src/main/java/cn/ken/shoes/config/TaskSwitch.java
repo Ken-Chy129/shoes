@@ -1,6 +1,7 @@
 package cn.ken.shoes.config;
 
 import cn.ken.shoes.ShoesContext;
+import cn.ken.shoes.common.LightningPricePolicy;
 import cn.ken.shoes.common.ListingFetchMode;
 import cn.ken.shoes.common.StockXPurchaseOperation;
 
@@ -39,6 +40,8 @@ public class TaskSwitch {
     private static final ConcurrentHashMap<String, Boolean> EXCEL_RUNNING_MAP = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Boolean> EXCEL_PROCESS_OUTSIDE_MAP = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> EXCEL_UNPROFITABLE_ACTION_MAP = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, LightningPricePolicy> EXCEL_LIGHTNING_POLICY_MAP =
+            new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Map<String, ShoesContext.PriceDownConfig>> EXCEL_INPUT_MAP =
             new ConcurrentHashMap<>();
 
@@ -177,10 +180,43 @@ public class TaskSwitch {
     }
 
     public static synchronized boolean tryStartExcel(String accountId, String inventoryType, ListingFetchMode fetchMode) {
+        return tryStartExcel(accountId, inventoryType, fetchMode, null);
+    }
+
+    public static synchronized boolean canStartExcel(String accountId, String inventoryType,
+                                                     ListingFetchMode fetchMode,
+                                                     boolean wantLightning) {
         if ("CUSTODIAL".equals(inventoryType) && CUSTODIAL_PRICE_RUNS.containsKey(accountId)) {
             return false;
         }
-        return tryStart(EXCEL_RUNNING_MAP, buildExcelKey(accountId, inventoryType, fetchMode));
+        for (ListingFetchMode mode : ListingFetchMode.values()) {
+            if (isExcelRunning(accountId, inventoryType, mode)) {
+                boolean runningLightning = getLightningPolicy(accountId, inventoryType, mode) != null;
+                if (runningLightning != wantLightning) {
+                    return false;
+                }
+            }
+        }
+        String key = buildExcelKey(accountId, inventoryType, fetchMode);
+        return !Boolean.TRUE.equals(EXCEL_RUNNING_MAP.get(key));
+    }
+
+    public static synchronized boolean tryStartExcel(String accountId, String inventoryType,
+                                                     ListingFetchMode fetchMode,
+                                                     LightningPricePolicy lightningPolicy) {
+        if (!canStartExcel(accountId, inventoryType, fetchMode, lightningPolicy != null)) {
+            return false;
+        }
+        String key = buildExcelKey(accountId, inventoryType, fetchMode);
+        if (!tryStart(EXCEL_RUNNING_MAP, key)) {
+            return false;
+        }
+        if (lightningPolicy != null) {
+            EXCEL_LIGHTNING_POLICY_MAP.put(key, lightningPolicy);
+        } else {
+            EXCEL_LIGHTNING_POLICY_MAP.remove(key);
+        }
+        return true;
     }
 
     private static final ConcurrentHashMap<String, AtomicBoolean> CUSTODIAL_PRICE_RUNS = new ConcurrentHashMap<>();
@@ -234,6 +270,7 @@ public class TaskSwitch {
         EXCEL_RUNNING_MAP.remove(key);
         EXCEL_PROCESS_OUTSIDE_MAP.remove(key);
         EXCEL_UNPROFITABLE_ACTION_MAP.remove(key);
+        EXCEL_LIGHTNING_POLICY_MAP.remove(key);
         EXCEL_INTERVAL_MAP.remove(key);
         EXCEL_INPUT_MAP.remove(key);
     }
@@ -271,6 +308,26 @@ public class TaskSwitch {
     public static void setUnprofitableAction(String accountId, String inventoryType,
                                              ListingFetchMode fetchMode, String action) {
         EXCEL_UNPROFITABLE_ACTION_MAP.put(buildExcelKey(accountId, inventoryType, fetchMode), action);
+    }
+
+    public static LightningPricePolicy getLightningPolicy(String accountId, String inventoryType) {
+        return getLightningPolicy(accountId, inventoryType, ListingFetchMode.ALL);
+    }
+
+    public static LightningPricePolicy getLightningPolicy(String accountId, String inventoryType,
+                                                          ListingFetchMode fetchMode) {
+        return EXCEL_LIGHTNING_POLICY_MAP.get(buildExcelKey(accountId, inventoryType, fetchMode));
+    }
+
+    public static void setLightningPolicy(String accountId, String inventoryType,
+                                          ListingFetchMode fetchMode,
+                                          LightningPricePolicy policy) {
+        String key = buildExcelKey(accountId, inventoryType, fetchMode);
+        if (policy == null) {
+            EXCEL_LIGHTNING_POLICY_MAP.remove(key);
+        } else {
+            EXCEL_LIGHTNING_POLICY_MAP.put(key, policy);
+        }
     }
 
     public static void setPriceDownInput(String accountId, String inventoryType,

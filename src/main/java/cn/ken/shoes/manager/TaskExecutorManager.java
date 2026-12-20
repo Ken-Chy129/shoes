@@ -6,6 +6,7 @@ import com.alibaba.fastjson.JSONObject;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import cn.ken.shoes.ShoesContext;
 import cn.ken.shoes.client.StockXClient;
+import cn.ken.shoes.common.LightningPricePolicy;
 import cn.ken.shoes.common.ListingFetchMode;
 import cn.ken.shoes.common.DelistMode;
 import cn.ken.shoes.common.ModelSearchOperation;
@@ -217,7 +218,7 @@ public class TaskExecutorManager {
                 return false;
             }
             return switch (taskType) {
-                case PRICE_DOWN -> {
+                case PRICE_DOWN, LIGHTNING_PRICE_DOWN -> {
                     boolean hasExcel = params.getBooleanValue("hasExcel");
                     Map<String, ShoesContext.PriceDownConfig> input = Map.of();
                     if (hasExcel) {
@@ -236,7 +237,9 @@ public class TaskExecutorManager {
                             params.getString("unprofitableAction"),
                             params.getLongValue("interval"),
                             listingFetchMode(params),
-                            input) != null;
+                            input,
+                            taskType,
+                            extractLightningPolicy(taskType, params)) != null;
                 }
                 case MODEL_SEARCH -> {
                     ModelSearchOperation operation = ModelSearchOperation.fromCode(params.getString("operation"));
@@ -300,7 +303,7 @@ public class TaskExecutorManager {
         }
         JSONObject params = task.getParams() == null ? new JSONObject() : JSONObject.parseObject(task.getParams());
         return switch (taskType) {
-            case PRICE_DOWN -> resumeExcelPriceDown(task, params);
+            case PRICE_DOWN, LIGHTNING_PRICE_DOWN -> resumeExcelPriceDown(task, taskType, params);
             case LISTING -> resumeSearchList(task, params, isModelNoSearch(params));
             case MODEL_SEARCH -> ModelSearchOperation.fromCode(params.getString("operation")) != null
                     ? resumeModelSearch(task, params)
@@ -422,7 +425,7 @@ public class TaskExecutorManager {
         }
         String account = source.getAccountName();
         return switch (taskType) {
-            case PRICE_DOWN -> {
+            case PRICE_DOWN, LIGHTNING_PRICE_DOWN -> {
                 String inventoryType = inventoryType(params);
                 boolean hasExcel = params.getBooleanValue("hasExcel");
                 Map<String, ShoesContext.PriceDownConfig> input = Map.of();
@@ -441,7 +444,9 @@ public class TaskExecutorManager {
                         params.getString("unprofitableAction"),
                         params.getLongValue("interval"),
                         listingFetchMode(params),
-                        input);
+                        input,
+                        taskType,
+                        extractLightningPolicy(taskType, params));
             }
             case LISTING -> {
                 if (isModelNoSearch(params) && params.getString("keywords") == null) {
@@ -881,16 +886,29 @@ public class TaskExecutorManager {
                                     boolean processOutsideExcel, String unprofitableAction,
                                     long intervalSeconds, ListingFetchMode fetchMode) {
         return startExcelPriceDown(accountId, inventoryType, hasExcel, processOutsideExcel,
-                unprofitableAction, intervalSeconds, fetchMode, null);
+                unprofitableAction, intervalSeconds, fetchMode, null, TaskTypeEnum.PRICE_DOWN, null);
+    }
+
+    public Long startLightningPriceDown(String accountId, String inventoryType, boolean hasExcel,
+                                        boolean processOutsideExcel, String unprofitableAction,
+                                        long intervalSeconds, ListingFetchMode fetchMode,
+                                        Integer lightningDiffThreshold, String noLightningAction) {
+        LightningPricePolicy policy = LightningPricePolicy.of(lightningDiffThreshold, noLightningAction);
+        return startExcelPriceDown(accountId, inventoryType, hasExcel, processOutsideExcel,
+                unprofitableAction, intervalSeconds, fetchMode, null,
+                TaskTypeEnum.LIGHTNING_PRICE_DOWN, policy);
     }
 
     private Long startExcelPriceDown(String accountId, String inventoryType, boolean hasExcel,
                                      boolean processOutsideExcel, String unprofitableAction,
                                      long intervalSeconds,
                                      ListingFetchMode fetchMode,
-                                     Map<String, ShoesContext.PriceDownConfig> inputOverride) {
+                                     Map<String, ShoesContext.PriceDownConfig> inputOverride,
+                                     TaskTypeEnum taskType,
+                                     LightningPricePolicy lightningPolicy) {
         inventoryType = defaultIfBlank(inventoryType, "STANDARD");
         fetchMode = fetchMode != null ? fetchMode : ListingFetchMode.ALL;
+        TaskTypeEnum effectiveTaskType = taskType != null ? taskType : TaskTypeEnum.PRICE_DOWN;
         StockXAccount account = StockXConfig.getAccount(accountId);
         if (account == null) {
             log.error("账号不存在: {}", accountId);
@@ -900,14 +918,18 @@ public class TaskExecutorManager {
             log.error("[{}]{}压价任务拒绝启动：按Excel货号搜索模式未上传Excel", accountId, inventoryType);
             return null;
         }
-        String params = new JSONObject()
+        JSONObject paramsJson = new JSONObject()
                 .fluentPut("inventoryType", inventoryType)
                 .fluentPut("hasExcel", hasExcel)
                 .fluentPut("processOutsideExcel", processOutsideExcel)
                 .fluentPut("listingFetchMode", fetchMode.getCode())
                 .fluentPut("unprofitableAction", unprofitableAction)
-                .fluentPut("interval", intervalSeconds)
-                .toJSONString();
+                .fluentPut("interval", intervalSeconds);
+        if (lightningPolicy != null) {
+            paramsJson.fluentPut("lightningDiffThreshold", lightningPolicy.diffThreshold())
+                    .fluentPut("noLightningAction", lightningPolicy.noLightningAction().getCode());
+        }
+        String params = paramsJson.toJSONString();
         // 保险：标记含 Excel 但压价数据为空（多见于重启后持久化也丢失）→ 拒绝盲跑，避免击穿最低价贱卖
         Map<String, ShoesContext.PriceDownConfig> effectiveInput = hasExcel
                 ? new LinkedHashMap<>(inputOverride != null
@@ -918,13 +940,13 @@ public class TaskExecutorManager {
             log.error("[{}]{}压价任务拒绝启动：标记含Excel但压价数据为空", accountId, inventoryType);
             return null;
         }
-        if (!TaskSwitch.tryStartExcel(accountId, inventoryType, fetchMode)) {
+        if (!TaskSwitch.tryStartExcel(accountId, inventoryType, fetchMode, lightningPolicy)) {
             log.info("压价任务通道已在运行: {}:{}:{}", accountId, inventoryType, fetchMode.getCode());
             return null;
         }
         Long taskId = null;
         try {
-            taskId = createTask("stockx", TaskTypeEnum.PRICE_DOWN.getCode(), account.getName(), params);
+            taskId = createTask("stockx", effectiveTaskType.getCode(), account.getName(), params);
             taskInputSnapshotStore.savePriceDown(taskId, effectiveInput);
             // 逐任务轮询间隔：>0 时按本次填写的值 seed 运行时缓存（不写账号配置）；<=0 时回退账号配置/默认值
             if (intervalSeconds > 0) {
@@ -940,9 +962,10 @@ public class TaskExecutorManager {
 
             StockXExcelPriceDownTaskRunner runner = new StockXExcelPriceDownTaskRunner(
                     account, inventoryType, fetchMode, stockXService, taskMapper);
-            new Thread(runner, "StockX-PriceDown-" + account.getName() + "-" + inventoryType
+            String threadPrefix = lightningPolicy != null ? "StockX-LightningPriceDown-" : "StockX-PriceDown-";
+            new Thread(runner, threadPrefix + account.getName() + "-" + inventoryType
                     + "-" + fetchMode.getCode()).start();
-            log.info("Excel压价任务已启动: [{}] {}", account.getName(), inventoryType);
+            log.info("{}任务已启动: [{}] {}", effectiveTaskType.getDesc(), account.getName(), inventoryType);
             return taskId;
         } catch (RuntimeException e) {
             if (taskId != null) {
@@ -953,19 +976,29 @@ public class TaskExecutorManager {
         }
     }
 
-    private Long resumeExcelPriceDown(TaskDO task, JSONObject params) {
+    private static LightningPricePolicy extractLightningPolicy(TaskTypeEnum taskType, JSONObject params) {
+        if (taskType != TaskTypeEnum.LIGHTNING_PRICE_DOWN) {
+            return null;
+        }
+        Integer threshold = params != null ? params.getInteger("lightningDiffThreshold") : null;
+        String action = params != null ? params.getString("noLightningAction") : null;
+        return LightningPricePolicy.of(threshold, action);
+    }
+
+    private Long resumeExcelPriceDown(TaskDO task, TaskTypeEnum taskType, JSONObject params) {
         String accountId = task.getAccountName();
         String inventoryType = inventoryType(params);
         StockXAccount account = StockXConfig.getAccount(accountId);
         boolean hasExcel = params.getBooleanValue("hasExcel");
         ListingFetchMode fetchMode = listingFetchMode(params);
+        LightningPricePolicy lightningPolicy = extractLightningPolicy(taskType, params);
         if (account == null) {
             return null;
         }
         if (fetchMode == ListingFetchMode.EXCEL_SEARCH && !hasExcel) {
             return null;
         }
-        if (!TaskSwitch.tryStartExcel(accountId, inventoryType, fetchMode)) {
+        if (!TaskSwitch.tryStartExcel(accountId, inventoryType, fetchMode, lightningPolicy)) {
             return null;
         }
         boolean resumed = false;
@@ -996,8 +1029,9 @@ public class TaskExecutorManager {
             TaskSwitch.setUnprofitableAction(accountId, inventoryType, fetchMode,
                     params.getString("unprofitableAction") != null ? params.getString("unprofitableAction") : "markup");
             TaskSwitch.setPriceDownInput(accountId, inventoryType, fetchMode, input);
+            String threadPrefix = lightningPolicy != null ? "StockX-LightningPriceDown-" : "StockX-PriceDown-";
             new Thread(new StockXExcelPriceDownTaskRunner(account, inventoryType, fetchMode, stockXService, taskMapper),
-                    "StockX-PriceDown-" + account.getName() + "-" + inventoryType
+                    threadPrefix + account.getName() + "-" + inventoryType
                             + "-" + fetchMode.getCode()).start();
             started = true;
             return task.getId();

@@ -2,6 +2,7 @@
 const TASK_TYPE = {
     LISTING: 'listing',
     PRICE_DOWN: 'price_down',
+    LIGHTNING_PRICE_DOWN: 'lightning_price_down',
     FETCH_LISTINGS: 'fetch_listings',
     EXCEL_DELIST: 'excel_delist',
     MODEL_SEARCH: 'model_search',
@@ -34,6 +35,7 @@ enum TASK_API {
     STOCKX_PRICE_DOWN_EXCEL_DATA = '/api/task/stockx/priceDownExcelData',
     // StockX Excel 多账号压价
     STOCKX_START_EXCEL_PRICE_DOWN = '/api/task/stockx/startExcelPriceDown',
+    STOCKX_START_LIGHTNING_PRICE_DOWN = '/api/task/stockx/startLightningPriceDown',
     STOCKX_RATE_STATUS = '/api/task/stockx/rateStatus',
     // 任务明细
     TASK_ITEM_PAGE = '/api/taskItem/page',

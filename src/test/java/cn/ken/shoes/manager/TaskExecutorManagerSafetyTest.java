@@ -1,6 +1,7 @@
 package cn.ken.shoes.manager;
 
 import cn.ken.shoes.ShoesContext;
+import cn.ken.shoes.common.LightningPricePolicy;
 import cn.ken.shoes.common.ListingFetchMode;
 import cn.ken.shoes.config.StockXConfig;
 import cn.ken.shoes.config.TaskSwitch;
@@ -464,6 +465,80 @@ class TaskExecutorManagerSafetyTest {
             assertThat(executedKeywords.get()).isEqualTo("IF4396-104\nDZ5485-612|true");
         } finally {
             TaskSwitch.clearSearchListRunState(900L);
+            StockXConfig.setAccounts(originalAccounts);
+        }
+    }
+
+    @Test
+    void startsAndRerunsLightningPriceDownTaskWithPersistedPolicyParams() throws Exception {
+        String accountName = "lightning-mgr-" + System.nanoTime();
+        List<StockXAccount> originalAccounts = new ArrayList<>(StockXConfig.getAccounts());
+        StockXAccount account = new StockXAccount();
+        account.setName(accountName);
+        account.setEnabled(true);
+        StockXConfig.setAccounts(List.of(account));
+
+        List<TaskDO> createdTasks = new ArrayList<>();
+        AtomicLong ids = new AtomicLong(500);
+        AtomicReference<LightningPricePolicy> observedPolicy = new AtomicReference<>();
+        CountDownLatch roundFinished = new CountDownLatch(1);
+        TaskMapper taskMapper = (TaskMapper) Proxy.newProxyInstance(
+                TaskMapper.class.getClassLoader(), new Class<?>[]{TaskMapper.class},
+                (proxy, method, args) -> {
+                    if ("insert".equals(method.getName())) {
+                        TaskDO task = (TaskDO) args[0];
+                        task.setId(ids.incrementAndGet());
+                        createdTasks.add(task);
+                        return 1;
+                    }
+                    if (method.getReturnType() == int.class) return 1;
+                    if (method.getReturnType() == long.class) return 0L;
+                    if (method.getReturnType() == boolean.class) return false;
+                    return null;
+                });
+        StockXService stubService = new StockXService() {
+            @Override
+            public void priceDownWithExcelForAccount(StockXAccount acc, String inv, ListingFetchMode mode) {
+                observedPolicy.set(TaskSwitch.getLightningPolicy(acc.getName(), inv, mode));
+                TaskSwitch.cancelExcel(acc.getName(), inv, mode);
+                roundFinished.countDown();
+            }
+        };
+
+        TaskExecutorManager manager = new TaskExecutorManager();
+        setField(manager, "taskMapper", taskMapper);
+        setField(manager, "stockXService", stubService);
+        setField(manager, "taskInputSnapshotStore", new TaskInputSnapshotStore(tempDir.resolve("lightning-snapshots")));
+
+        try {
+            Long taskId = manager.startLightningPriceDown(
+                    accountName, "STANDARD", false, true, "delist", 60,
+                    ListingFetchMode.ALL, 35, "add_100");
+
+            assertThat(taskId).isEqualTo(501L);
+            assertThat(createdTasks).hasSize(1);
+            TaskDO created = createdTasks.get(0);
+            assertThat(created.getTaskType()).isEqualTo("lightning_price_down");
+            assertThat(created.getParams())
+                    .contains("\"lightningDiffThreshold\":35", "\"noLightningAction\":\"add_100\"");
+            assertThat(roundFinished.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(observedPolicy.get())
+                    .isEqualTo(new LightningPricePolicy(35, LightningPricePolicy.NoLightningAction.ADD_100));
+
+            long deadline = System.currentTimeMillis() + 1000;
+            while (TaskSwitch.isExcelRunning(accountName, "STANDARD", ListingFetchMode.ALL)
+                    && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10);
+            }
+            created.setStatus("cancel");
+            Long rerunId = manager.rerunTask(created);
+            assertThat(rerunId).isEqualTo(502L);
+            assertThat(createdTasks.get(1).getTaskType()).isEqualTo("lightning_price_down");
+            assertThat(createdTasks.get(1).getParams())
+                    .contains("\"lightningDiffThreshold\":35", "\"noLightningAction\":\"add_100\"");
+        } finally {
+            TaskSwitch.cancelExcel(accountName, "STANDARD", ListingFetchMode.ALL);
+            TaskSwitch.clearExcelState(accountName, "STANDARD");
             StockXConfig.setAccounts(originalAccounts);
         }
     }

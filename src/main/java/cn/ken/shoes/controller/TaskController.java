@@ -3,6 +3,7 @@ package cn.ken.shoes.controller;
 import cn.hutool.core.util.StrUtil;
 import cn.ken.shoes.ShoesContext;
 import cn.ken.shoes.config.StockXConfig;
+import cn.ken.shoes.config.TaskSwitch;
 import cn.ken.shoes.common.PageResult;
 import cn.ken.shoes.common.Result;
 import cn.ken.shoes.common.ListingFetchMode;
@@ -15,6 +16,7 @@ import cn.ken.shoes.common.StockXOrderCategory;
 import cn.ken.shoes.common.StockXPurchaseOperation;
 import cn.ken.shoes.manager.ConfigManager;
 import cn.ken.shoes.manager.TaskExecutorManager;
+import cn.ken.shoes.manager.TaskInputSnapshotStore;
 import cn.ken.shoes.manager.StockXPriceRateStateManager;
 import cn.ken.shoes.model.entity.TaskDO;
 import cn.ken.shoes.model.excel.ModelNoSearchExcel;
@@ -67,6 +69,9 @@ public class TaskController {
 
     @Resource
     private ConfigManager configManager;
+
+    @Resource
+    private TaskInputSnapshotStore taskInputSnapshotStore;
 
     @Resource
     private StockXShippingExtensionService shippingExtensionService;
@@ -268,15 +273,30 @@ public class TaskController {
 
     // ==================== StockX Excel 压价 ====================
 
+    public Result<Integer> uploadPriceDownExcel(MultipartFile file,
+                                                String accountId,
+                                                String inventoryType) throws IOException {
+        return uploadPriceDownExcel(file, accountId, inventoryType, null, null);
+    }
+
     @PostMapping("stockx/uploadPriceDownExcel")
     public Result<Integer> uploadPriceDownExcel(@RequestParam("file") MultipartFile file,
                                                 @RequestParam("accountId") String accountId,
-                                                @RequestParam("inventoryType") String inventoryType) throws IOException {
+                                                @RequestParam("inventoryType") String inventoryType,
+                                                @RequestParam(value = "taskType", required = false) String taskType,
+                                                @RequestParam(value = "listingFetchMode", required = false) String listingFetchMode) throws IOException {
         if (!"STANDARD".equals(inventoryType) && !"CUSTODIAL".equals(inventoryType)) {
             return Result.buildError("无效的库存类型: " + inventoryType);
         }
         if (StockXConfig.getAccount(accountId) == null) {
             return Result.buildError("账号不存在: " + accountId);
+        }
+        if (StrUtil.isNotBlank(taskType) || StrUtil.isNotBlank(listingFetchMode)) {
+            boolean wantLightning = TaskTypeEnum.LIGHTNING_PRICE_DOWN.getCode().equalsIgnoreCase(taskType);
+            ListingFetchMode fetchMode = ListingFetchMode.fromCode(listingFetchMode);
+            if (!TaskSwitch.canStartExcel(accountId, inventoryType, fetchMode, wantLightning)) {
+                return Result.buildError("该账号对应库存类型的压价/改价任务正在运行，请先终止后再上传新Excel");
+            }
         }
         List<StockXPriceDownInputExcel> list = EasyExcel.read(file.getInputStream())
                 .head(StockXPriceDownInputExcel.class)
@@ -293,10 +313,32 @@ public class TaskController {
     }
 
     @GetMapping("stockx/priceDownExcelData")
-    public Result<List<Map<String, Object>>> getPriceDownExcelData(@RequestParam("accountId") String accountId,
+    public Result<List<Map<String, Object>>> getPriceDownExcelData(@RequestParam(value = "taskId", required = false) Long taskId,
+                                                                   @RequestParam("accountId") String accountId,
                                                                    @RequestParam("inventoryType") String inventoryType) {
+        Map<String, ShoesContext.PriceDownConfig> sourceMap = null;
+        if (taskId != null) {
+            if (taskInputSnapshotStore != null) {
+                sourceMap = taskInputSnapshotStore.loadPriceDown(taskId).orElse(null);
+            }
+            if (sourceMap == null && taskService != null) {
+                TaskDO task = taskService.getTaskById(taskId);
+                if (task != null && task.getParams() != null) {
+                    try {
+                        JSONObject params = JSONObject.parseObject(task.getParams());
+                        if (params != null && Boolean.FALSE.equals(params.getBoolean("hasExcel"))) {
+                            sourceMap = Map.of();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        if (sourceMap == null) {
+            sourceMap = ShoesContext.getPriceDownMap(accountId, inventoryType);
+        }
         List<Map<String, Object>> result = new ArrayList<>();
-        ShoesContext.getPriceDownMap(accountId, inventoryType).forEach((key, config) -> {
+        sourceMap.forEach((key, config) -> {
             String[] parts = key.split(":");
             result.add(Map.of(
                     "styleId", parts[0],
@@ -333,6 +375,44 @@ public class TaskController {
                 unprofitableAction != null ? unprofitableAction : "markup", interval, fetchMode);
         if (taskId == null) {
             return Result.buildError("任务已在运行、账号不存在或Excel输入为空");
+        }
+        return Result.buildSuccess(true);
+    }
+
+    @PostMapping("stockx/startLightningPriceDown")
+    public Result<Boolean> startLightningPriceDown(@RequestBody JSONObject body) {
+        String accountId = body.getString("accountId");
+        String inventoryType = body.getString("inventoryType");
+        if (StrUtil.isBlank(accountId) || StrUtil.isBlank(inventoryType)) {
+            return Result.buildError("accountId和inventoryType不能为空");
+        }
+        if (!"STANDARD".equals(inventoryType) && !"CUSTODIAL".equals(inventoryType)) {
+            return Result.buildError("无效的库存类型: " + inventoryType);
+        }
+        boolean hasExcel = body.getBooleanValue("hasExcel");
+        boolean processOutside = body.getBooleanValue("processOutsideExcel");
+        ListingFetchMode fetchMode = ListingFetchMode.fromCode(body.getString("listingFetchMode"));
+        if (fetchMode == ListingFetchMode.EXCEL_SEARCH && !hasExcel) {
+            return Result.buildError("按Excel货号搜索必须上传压价Excel");
+        }
+        Integer diffThreshold = body.getInteger("lightningDiffThreshold");
+        if (diffThreshold != null && diffThreshold < 0) {
+            return Result.buildError("闪电差价阈值不能小于0");
+        }
+        String noLightningAction = body.getString("noLightningAction");
+        if (StrUtil.isNotBlank(noLightningAction)
+                && !"delist".equalsIgnoreCase(noLightningAction)
+                && !"add_100".equalsIgnoreCase(noLightningAction)) {
+            return Result.buildError("无效的无闪电价操作: " + noLightningAction);
+        }
+        String unprofitableAction = body.getString("unprofitableAction");
+        long interval = body.getLongValue("interval");
+        Long taskId = taskExecutorManager.startLightningPriceDown(
+                accountId, inventoryType, hasExcel, processOutside,
+                unprofitableAction != null ? unprofitableAction : "markup",
+                interval, fetchMode, diffThreshold, noLightningAction);
+        if (taskId == null) {
+            return Result.buildError("任务已在运行（含同账号普通压价/寄存改价）、账号不存在或Excel输入为空");
         }
         return Result.buildSuccess(true);
     }
