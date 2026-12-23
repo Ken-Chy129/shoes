@@ -260,6 +260,10 @@ public class StockXService {
     /** 按货号搜索时单个货号最多拉取20页，避免异常分页导致单轮任务无限占用内存和时间 */
     private static final int SEARCH_MAX_PAGES_PER_STYLE = 20;
 
+    /** 全量扫页时单页瞬时查询失败重试次数与基础退避间隔（单测可调小） */
+    private static final int SELLING_ITEMS_PAGE_MAX_RETRIES = 3;
+    long sellingItemsPageRetryBaseDelayMs = 2_000L;
+
     /** 上架校验轮询：最多查 18 次、每次间隔 5 秒(约 90s，全部落定即提前结束)，等待 StockX 异步创建 listing 落地 */
     private static final int CREATE_VERIFY_MAX_ATTEMPTS = 18;
     private static final long CREATE_VERIFY_DELAY_MS = 5000;
@@ -439,6 +443,10 @@ public class StockXService {
                 : List.of();
         int searchStyleIndex = 0;
 
+        List<String> roundToDelete = new ArrayList<>();
+        Map<String, Long> roundDeleteToTaskInfo = new HashMap<>();
+        Set<String> seenListingIds = new HashSet<>();
+
         while (effectiveFetchMode == ListingFetchMode.EXCEL_SEARCH ? searchStyleIndex < searchStyleIds.size() : hasMore) {
             if (TaskSwitch.isExcelCancelled(accountId, inventoryType, effectiveFetchMode)) {
                 log.info("[{}]{}压价任务已取消", accountName, inventoryType);
@@ -449,6 +457,7 @@ public class StockXService {
             List<JSONObject> batchItems = new ArrayList<>();
             int pagesCollected = 0;
             String searchedStyleId = null;
+            boolean abortSearchRound = false;
             if (effectiveFetchMode == ListingFetchMode.EXCEL_SEARCH) {
                 searchedStyleId = searchStyleIds.get(searchStyleIndex++);
                 int searchPageNumber = 1;
@@ -460,7 +469,8 @@ public class StockXService {
                     if (jsonObject == null) {
                         log.error("[{}] priceDownWithExcel 按货号查询失败，结束本轮等待重试, inventoryType:{}, styleId:{}, page:{}",
                                 accountName, inventoryType, searchedStyleId, searchPageNumber);
-                        return;
+                        abortSearchRound = true;
+                        break;
                     }
                     if (jsonObject.getBooleanValue("_unauthorized")) {
                         log.error("[{}] priceDownWithExcel Token已过期，终止本轮压价", accountName);
@@ -470,6 +480,10 @@ public class StockXService {
                     String expectedStyleId = searchedStyleId;
                     for (JSONObject item : items) {
                         if (expectedStyleId.equalsIgnoreCase(item.getString("styleId"))) {
+                            String listingId = item.getString("id");
+                            if (StrUtil.isNotBlank(listingId) && !seenListingIds.add(listingId)) {
+                                continue;
+                            }
                             item.put("styleId", expectedStyleId);
                             batchItems.add(item);
                         }
@@ -480,15 +494,20 @@ public class StockXService {
                     if (searchHasMore && pagesCollected >= SEARCH_MAX_PAGES_PER_STYLE) {
                         log.error("[{}] priceDownWithExcel 按货号查询超过单货号{}页安全上限，放弃本轮且不处理部分数据, inventoryType:{}, styleId:{}",
                                 accountName, SEARCH_MAX_PAGES_PER_STYLE, inventoryType, searchedStyleId);
-                        return;
+                        abortSearchRound = true;
+                        break;
                     }
                 }
             } else {
                 while (pagesCollected < pagesPerBatch && hasMore) {
                     if (TaskSwitch.isExcelCancelled(accountId, inventoryType, effectiveFetchMode)) break;
-                    JSONObject jsonObject = stockXClient.querySellingItemsByInventoryType(inventoryType, pageNumber, account);
+                    JSONObject jsonObject = querySellingItemsPageWithRetry(
+                            accountId, inventoryType, effectiveFetchMode, pageNumber, account);
                     if (jsonObject == null) {
-                        log.error("[{}] priceDownWithExcel querySellingItems failed, inventoryType:{}, page:{}", accountName, inventoryType, pageNumber);
+                        if (!TaskSwitch.isExcelCancelled(accountId, inventoryType, effectiveFetchMode)) {
+                            log.error("[{}] priceDownWithExcel querySellingItems failed after {} attempts, inventoryType:{}, page:{}",
+                                    accountName, SELLING_ITEMS_PAGE_MAX_RETRIES, inventoryType, pageNumber);
+                        }
                         hasMore = false;
                         break;
                     }
@@ -496,22 +515,36 @@ public class StockXService {
                         log.error("[{}] priceDownWithExcel Token已过期，终止本轮压价", accountName);
                         throw new RuntimeException("TOKEN_EXPIRED");
                     }
-                    List<JSONObject> items = jsonObject.getJSONArray("items").toJavaList(JSONObject.class);
+                    var itemsArray = jsonObject.getJSONArray("items");
+                    List<JSONObject> items = itemsArray != null ? itemsArray.toJavaList(JSONObject.class) : List.of();
                     if (items.isEmpty()) {
                         hasMore = false;
                         break;
                     }
-                    batchItems.addAll(items);
+                    for (JSONObject item : items) {
+                        String listingId = item.getString("id");
+                        if (StrUtil.isNotBlank(listingId) && !seenListingIds.add(listingId)) {
+                            continue;
+                        }
+                        batchItems.add(item);
+                    }
                     hasMore = jsonObject.getBooleanValue("hasMore");
                     pageNumber++;
                     pagesCollected++;
                 }
             }
 
+            if (abortSearchRound) {
+                break;
+            }
+
             if (batchItems.isEmpty()) {
                 if (effectiveFetchMode == ListingFetchMode.EXCEL_SEARCH) {
                     log.info("[{}] priceDownWithExcel[{}] 货号{}未找到在售商品",
                             accountName, inventoryType, searchedStyleId);
+                    continue;
+                }
+                if (hasMore && !TaskSwitch.isExcelCancelled(accountId, inventoryType, effectiveFetchMode)) {
                     continue;
                 }
                 break;
@@ -546,8 +579,6 @@ public class StockXService {
             // ===== 处理本批次所有分组 =====
             List<Map<String, String>> toPriceDown = new ArrayList<>();
             Map<String, Pair<Long, String>> listingToTaskInfo = new HashMap<>();
-            List<String> toDelete = new ArrayList<>();
-            Map<String, Long> deleteToTaskInfo = new HashMap<>();
 
             for (Map.Entry<String, List<JSONObject>> entry : grouped.entrySet()) {
                 if (TaskSwitch.isExcelCancelled(accountId, inventoryType, effectiveFetchMode)) break;
@@ -574,7 +605,7 @@ public class StockXService {
                     totalSkip += processProfitDrivenPriceDownGroup(taskId, accountId, inventoryType, effectiveFetchMode,
                             styleId, listings, account, PriceDownType.DEFAULT, 0, true,
                             unprofitableAction, lightningPolicy,
-                            toPriceDown, listingToTaskInfo, toDelete, deleteToTaskInfo);
+                            toPriceDown, listingToTaskInfo, roundToDelete, roundDeleteToTaskInfo);
                     continue;
                 }
 
@@ -594,7 +625,7 @@ public class StockXService {
                     totalSkip += processProfitDrivenPriceDownGroup(taskId, accountId, inventoryType, effectiveFetchMode,
                             styleId, listings, account, effectiveType, config.minPrice(), false,
                             unprofitableAction, lightningPolicy,
-                            toPriceDown, listingToTaskInfo, toDelete, deleteToTaskInfo);
+                            toPriceDown, listingToTaskInfo, roundToDelete, roundDeleteToTaskInfo);
                     continue;
                 }
 
@@ -699,54 +730,112 @@ public class StockXService {
                     totalPriceDown += confirmed;
                 }
             }
+        }
 
-            // ===== 批量下架 =====
-            if (!toDelete.isEmpty()
-                    && !TaskSwitch.isExcelCancelled(accountId, inventoryType, effectiveFetchMode)) {
-                // StockX 每批上限 100，此处按 50/批分批下架；每批各自回查校验，结果汇总
-                int delBatchLimit = 50;
-                Map<String, String> delResult = new HashMap<>();
-                for (int i = 0; i < toDelete.size(); i += delBatchLimit) {
-                    if (TaskSwitch.isExcelCancelled(accountId, inventoryType, effectiveFetchMode)) {
-                        break;
-                    }
-                    List<String> delChunk = toDelete.subList(i, Math.min(i + delBatchLimit, toDelete.size()));
-                    String delBatchId = null;
-                    String delFailReason = null;
+        // ===== 本轮扫页完成后统一批量下架，避免分页过程中删单导致后续页码偏移漏扫 =====
+        int totalDelete = 0;
+        if (!roundToDelete.isEmpty()
+                && !TaskSwitch.isExcelCancelled(accountId, inventoryType, effectiveFetchMode)) {
+            totalDelete = executePendingDeletes(account, inventoryType, effectiveFetchMode,
+                    roundToDelete, roundDeleteToTaskInfo);
+        }
+
+        log.info("[{}] priceDownWithExcel[{}] finished, totalPriceDown:{}, totalDelete:{}, totalSkip:{}, cost:{}",
+                accountName, inventoryType, totalPriceDown, totalDelete, totalSkip, TimeUtil.getCostMin(taskStartTime));
+    }
+
+    private JSONObject querySellingItemsPageWithRetry(String accountId,
+                                                      String inventoryType,
+                                                      ListingFetchMode fetchMode,
+                                                      int pageNumber,
+                                                      StockXAccount account) {
+        for (int attempt = 1; attempt <= SELLING_ITEMS_PAGE_MAX_RETRIES; attempt++) {
+            if (TaskSwitch.isExcelCancelled(accountId, inventoryType, fetchMode)) {
+                return null;
+            }
+            JSONObject jsonObject = stockXClient.querySellingItemsByInventoryType(inventoryType, pageNumber, account);
+            if (jsonObject != null) {
+                return jsonObject;
+            }
+            if (attempt < SELLING_ITEMS_PAGE_MAX_RETRIES) {
+                long delayMs = sellingItemsPageRetryBaseDelayMs * attempt;
+                log.warn("[{}] priceDownWithExcel 第{}页查询返回空，{}/{}次重试前等待{}ms, inventoryType:{}",
+                        account.getName(), pageNumber, attempt, SELLING_ITEMS_PAGE_MAX_RETRIES, delayMs, inventoryType);
+                if (delayMs > 0) {
                     try {
-                        delBatchId = stockXClient.deleteItems(delChunk, account);
-                    } catch (StockXRateLimitException | TaskCancelledException e) {
-                        throw e; // 限流冷却耗尽 / 取消：交给本轮与 runner 处理
-                    } catch (RuntimeException e) {
-                        if ("TOKEN_EXPIRED".equals(e.getMessage())) {
-                            throw e; // Token 过期：终止本轮
-                        }
-                        delFailReason = e.getMessage() != null ? e.getMessage() : "下架失败";
-                        if (delFailReason.length() > 100) {
-                            delFailReason = delFailReason.substring(0, 100);
-                        }
-                    }
-                    if (delFailReason != null) {
-                        for (String lid : delChunk) {
-                            delResult.put(lid, delFailReason);
-                        }
-                    } else {
-                        // 已受理(QUEUED)，按 batchId 回查校验是否真正下架
-                        delResult.putAll(stockXClient.verifyDeleteBatch(delBatchId, delChunk, account,
-                                () -> TaskSwitch.isExcelCancelled(accountId, inventoryType, effectiveFetchMode)));
-                    }
-                }
-                for (String lid : toDelete) {
-                    Long tid = deleteToTaskInfo.get(lid);
-                    if (tid != null) {
-                        updateTaskItemResult(tid, delResult.getOrDefault(lid, "下架未确认"));
+                        Thread.sleep(delayMs);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return null;
                     }
                 }
             }
         }
+        return null;
+    }
 
-        log.info("[{}] priceDownWithExcel[{}] finished, totalPriceDown:{}, totalSkip:{}, cost:{}",
-                accountName, inventoryType, totalPriceDown, totalSkip, TimeUtil.getCostMin(taskStartTime));
+    private int executePendingDeletes(StockXAccount account,
+                                      String inventoryType,
+                                      ListingFetchMode effectiveFetchMode,
+                                      List<String> pendingDeletes,
+                                      Map<String, Long> deleteToTaskInfo) {
+        String accountId = account.getName();
+        List<String> uniqueToDelete = pendingDeletes.stream()
+                .filter(StrUtil::isNotBlank)
+                .distinct()
+                .toList();
+        if (uniqueToDelete.isEmpty()) {
+            return 0;
+        }
+        log.info("[{}] priceDownWithExcel[{}] 扫页完成，开始统一批量下架共{}条",
+                accountId, inventoryType, uniqueToDelete.size());
+        // StockX 每批上限 100，此处按 50/批分批下架；每批各自回查校验并立即落库
+        int delBatchLimit = 50;
+        int confirmedDeletes = 0;
+        for (int i = 0; i < uniqueToDelete.size(); i += delBatchLimit) {
+            if (TaskSwitch.isExcelCancelled(accountId, inventoryType, effectiveFetchMode)) {
+                break;
+            }
+            List<String> delChunk = uniqueToDelete.subList(i, Math.min(i + delBatchLimit, uniqueToDelete.size()));
+            String delBatchId = null;
+            String delFailReason = null;
+            try {
+                delBatchId = stockXClient.deleteItems(delChunk, account);
+            } catch (StockXRateLimitException | TaskCancelledException e) {
+                throw e; // 限流冷却耗尽 / 取消：交给本轮与 runner 处理
+            } catch (RuntimeException e) {
+                if ("TOKEN_EXPIRED".equals(e.getMessage())) {
+                    throw e; // Token 过期：终止本轮
+                }
+                delFailReason = e.getMessage() != null ? e.getMessage() : "下架失败";
+                if (delFailReason.length() > 100) {
+                    delFailReason = delFailReason.substring(0, 100);
+                }
+            }
+            Map<String, String> chunkResult;
+            if (delFailReason != null) {
+                chunkResult = new HashMap<>();
+                for (String lid : delChunk) {
+                    chunkResult.put(lid, delFailReason);
+                }
+            } else {
+                // 已受理(QUEUED)，按 batchId 回查校验是否真正下架
+                Map<String, String> verified = stockXClient.verifyDeleteBatch(delBatchId, delChunk, account,
+                        () -> TaskSwitch.isExcelCancelled(accountId, inventoryType, effectiveFetchMode));
+                chunkResult = verified != null ? verified : Map.of();
+            }
+            for (String lid : delChunk) {
+                String result = chunkResult.getOrDefault(lid, "下架未确认");
+                if ("下架成功".equals(result)) {
+                    confirmedDeletes++;
+                }
+                Long tid = deleteToTaskInfo.get(lid);
+                if (tid != null) {
+                    updateTaskItemResult(tid, result);
+                }
+            }
+        }
+        return confirmedDeletes;
     }
 
     // ==================== 搜索上架 ====================
